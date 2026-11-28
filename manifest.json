@@ -1,0 +1,8 @@
+{
+  "name": "Drone HDR Merge",
+  "short_name": "HDR Merge",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0d0f12",
+  "theme_color": "#0d0f12"
+}
