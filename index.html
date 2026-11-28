@@ -5,38 +5,74 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>Drone HDR Merge — M1</title>
+  <title>Drone HDR Merge</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <header>
     <h1>Drone HDR Merge</h1>
-    <span class="badge">Milestone 1 • DNG Decoder</span>
+    <span class="badge">M2 • HDR + JPG</span>
   </header>
 
   <main>
     <section class="card controls">
       <label class="file-btn" for="dngInput">
-        Select Mini 3 Pro DNG
+        Select 3–5 Mini 3 Pro DNGs
       </label>
-      <input id="dngInput" type="file" hidden />
+      <input id="dngInput" type="file" multiple hidden />
 
-      <label class="toggle">
-        <input id="halfSizeToggle" type="checkbox" checked />
-        <span>Half-size decode (faster preview)</span>
-      </label>
+      <div id="progressWrap" class="progress-wrap hidden">
+        <div id="progressBar" class="progress-bar"></div>
+      </div>
 
-      <div id="status" class="status">Ready. Pick a .DNG file from Files or Photos.</div>
+      <div id="status" class="status">Ready. Select 3 or 5 AEB .DNG files from Files or Photos.</div>
     </section>
 
-    <section id="previewCard" class="card hidden">
-      <canvas id="previewCanvas"></canvas>
-      <div id="metaGrid" class="meta-grid"></div>
+    <section id="editorSection" class="card hidden">
+      <div class="preview-header">
+        <strong>Merged Preview</strong>
+        <span id="resolutionBadge" class="badge"></span>
+      </div>
 
-      <details class="raw-meta">
-        <summary>Raw LibRaw Metadata (JSON)</summary>
-        <pre id="metaJson"></pre>
+      <canvas id="previewCanvas"></canvas>
+
+      <div class="mode-row">
+        <button type="button" class="mode-btn active" data-mode="mertens">Exposure Fusion</button>
+        <button type="button" class="mode-btn" data-mode="aces">ACES Filmic</button>
+      </div>
+
+      <div class="sliders">
+        <div class="slider-row">
+          <div class="slider-head"><span>Exposure</span><span id="exposureVal">0.00 EV</span></div>
+          <input id="exposureSlider" type="range" min="-2" max="2" step="0.05" value="0" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Highlights</span><span id="highlightsVal">0</span></div>
+          <input id="highlightsSlider" type="range" min="-100" max="100" step="2" value="0" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Shadows</span><span id="shadowsVal">0</span></div>
+          <input id="shadowsSlider" type="range" min="-100" max="100" step="2" value="0" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Contrast</span><span id="contrastVal">+10</span></div>
+          <input id="contrastSlider" type="range" min="-50" max="50" step="1" value="10" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Vibrance</span><span id="vibranceVal">+15</span></div>
+          <input id="vibranceSlider" type="range" min="-50" max="50" step="1" value="15" />
+        </div>
+      </div>
+
+      <div class="action-row">
+        <button id="resetSlidersBtn" type="button" class="secondary-btn">Reset</button>
+        <button id="exportJpgBtn" type="button" class="primary-btn" disabled>Save Full-Res JPG</button>
+      </div>
+
+      <details class="brackets-details">
+        <summary>Bracket EV & Alignment Report</summary>
+        <div id="bracketList" class="bracket-list"></div>
       </details>
     </section>
 
