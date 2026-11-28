@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Drone HDR Merge — M1</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header>
+    <h1>Drone HDR Merge</h1>
+    <span class="badge">Milestone 1 • DNG Decoder</span>
+  </header>
+
+  <main>
+    <section class="card controls">
+      <label class="file-btn" for="dngInput">
+        Select Mini 3 Pro DNG
+      </label>
+      <input id="dngInput" type="file" hidden />
+
+      <label class="toggle">
+        <input id="halfSizeToggle" type="checkbox" checked />
+        <span>Half-size decode (faster preview)</span>
+      </label>
+
+      <div id="status" class="status">Ready. Pick a .DNG file from Files or Photos.</div>
+    </section>
+
+    <section id="previewCard" class="card hidden">
+      <canvas id="previewCanvas"></canvas>
+      <div id="metaGrid" class="meta-grid"></div>
+
+      <details class="raw-meta">
+        <summary>Raw LibRaw Metadata (JSON)</summary>
+        <pre id="metaJson"></pre>
+      </details>
+    </section>
+
+    <section class="card log-card">
+      <div class="log-header">
+        <strong>Device Log</strong>
+        <button id="clearLogBtn" type="button">Clear</button>
+      </div>
+      <pre id="logOutput"></pre>
+    </section>
+  </main>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
