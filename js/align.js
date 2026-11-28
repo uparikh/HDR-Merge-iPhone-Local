@@ -1,259 +1,253 @@
-// 2-Stage Coarse-to-Fine Euclidean Alignment (MTB + Gauss-Newton ECC)
+/**
+ * 2-Stage Coarse-to-Fine Euclidean Alignment for DJI AEB Brackets
+ * Stage A: 4-level Pyramid Median Threshold Bitmap (MTB) for large X/Y wind drift
+ * Stage B: Gain/bias-invariant Euclidean ECC (Gauss-Newton) for sub-pixel shift + rotation
+ *
+ * Warp convention:
+ * Given a pixel (x, y) in the reference frame, the corresponding coordinate (x', y')
+ * to sample in the moving bracket is:
+ *   x' =  cos(theta)*(x - cx) - sin(theta)*(y - cy) + cx + tx
+ *   y' =  sin(theta)*(x - cx) + cos(theta)*(y - cy) + cy + ty
+ */
 
-export function rgb16PpmToGrayProxy(ppmData, srcW, srcH, dataOffset, targetW = 768) {
-  const scale = Math.min(1, targetW / srcW);
-  const w = Math.max(64, Math.round(srcW * scale));
-  const h = Math.max(64, Math.round(srcH * scale));
-  const gray = new Float32Array(w * h);
+/**
+ * Downscales an RGBA (Uint8ClampedArray) or RGB (Float32Array) image
+ * into a compact normalized [0..1] grayscale Float32Array proxy.
+ */
+export function buildGrayProxy(pixels, srcWidth, srcHeight, channels = 4, targetMaxDim = 640) {
+  const scale = Math.min(1, targetMaxDim / Math.max(srcWidth, srcHeight));
+  const width = Math.max(64, Math.round(srcWidth * scale));
+  const height = Math.max(64, Math.round(srcHeight * scale));
+  const data = new Float32Array(width * height);
 
-  const stepX = srcW / w;
-  const stepY = srcH / h;
-  const inv65535 = 1 / 65535;
+  const xRatio = srcWidth / width;
+  const yRatio = srcHeight / height;
+  const norm = pixels instanceof Float32Array ? 1 : 1 / 255;
+
+  for (let y = 0; y < height; y++) {
+    const sy0 = Math.floor(y * yRatio);
+    const sy1 = Math.min(srcHeight - 1, Math.max(sy0 + 1, Math.floor((y + 1) * yRatio)));
+
+    for (let x = 0; x < width; x++) {
+      const sx0 = Math.floor(x * xRatio);
+      const sx1 = Math.min(srcWidth - 1, Math.max(sx0 + 1, Math.floor((x + 1) * xRatio)));
+
+      let sum = 0;
+      let count = 0;
+      for (let sy = sy0; sy < sy1; sy++) {
+        const rowOffset = sy * srcWidth * channels;
+        for (let sx = sx0; sx < sx1; sx++) {
+          const idx = rowOffset + sx * channels;
+          const r = pixels[idx] * norm;
+          const g = pixels[idx + 1] * norm;
+          const b = pixels[idx + 2] * norm;
+          sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          count++;
+        }
+      }
+      data[y * width + x] = count > 0 ? sum / count : 0;
+    }
+  }
+
+  return { data, width, height };
+}
+
+/**
+ * Aligns movProxy to refProxy and returns the rigid warp in FULL-RES pixel coordinates.
+ */
+export function alignToReference(refProxy, movProxy, fullWidth, fullHeight) {
+  const { width, height } = refProxy;
+  const scaleX = fullWidth / width;
+  const scaleY = fullHeight / height;
+
+  // Stage A: Coarse X/Y shift via 4-level Pyramid MTB
+  const coarse = runPyramidMTB(refProxy, movProxy, 4);
+
+  // Stage B: Sub-pixel X/Y + rotation via 2-level ECC refinement
+  const refined = runPyramidECC(refProxy, movProxy, coarse.tx, coarse.ty);
+
+  return {
+    tx: refined.tx * scaleX,
+    ty: refined.ty * scaleY,
+    theta: refined.theta, // radians
+    correlation: refined.correlation,
+    coarseShiftProxy: coarse
+  };
+}
+
+/**
+ * Computes the largest axis-aligned inner rectangle [x, y, width, height]
+ * that maps strictly inside every aligned bracket (eliminates black borders).
+ */
+export function computeOverlapCrop(width, height, transforms, pad = 2) {
+  let left = pad;
+  let right = width - 1 - pad;
+  let top = pad;
+  let bottom = height - 1 - pad;
+
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+
+  // Iteratively pull in any edge whose corners map outside a bracket
+  for (let pass = 0; pass < 6; pass++) {
+    for (const t of transforms) {
+      const cos = Math.cos(t.theta);
+      const sin = Math.sin(t.theta);
+
+      const corners = [
+        [left, top],
+        [right, top],
+        [left, bottom],
+        [right, bottom]
+      ];
+
+      for (const [x, y] of corners) {
+        const u = x - cx;
+        const v = y - cy;
+        const xp = cos * u - sin * v + cx + t.tx;
+        const yp = sin * u + cos * v + cy + t.ty;
+
+        if (xp < pad) left += pad - xp;
+        if (xp > width - 1 - pad) right -= xp - (width - 1 - pad);
+        if (yp < pad) top += pad - yp;
+        if (yp > height - 1 - pad) bottom -= yp - (height - 1 - pad);
+      }
+    }
+  }
+
+  const x = Math.max(0, Math.ceil(left));
+  const y = Math.max(0, Math.ceil(top));
+  const maxX = Math.min(width, Math.floor(right));
+  const maxY = Math.min(height, Math.floor(bottom));
+
+  return {
+    x,
+    y,
+    width: Math.max(1, maxX - x),
+    height: Math.max(1, maxY - y)
+  };
+}
+
+/* =========================================================================
+ * Stage A: Pyramid Median Threshold Bitmap (MTB)
+ * ========================================================================= */
+
+function downsample2x(img) {
+  const w = Math.floor(img.width / 2);
+  const h = Math.floor(img.height / 2);
+  const out = new Float32Array(w * h);
 
   for (let y = 0; y < h; y++) {
-    const sy = Math.min(srcH - 1, Math.floor(y * stepY));
-    const rowOff = dataOffset + sy * srcW * 6;
-    const dstRow = y * w;
-    for (let x = 0; x < w; x++) {
-      const sx = Math.min(srcW - 1, Math.floor(x * stepX));
-      const p = rowOff + sx * 6;
-      const r = ((ppmData[p] << 8) | ppmData[p + 1]) * inv65535;
-      const g = ((ppmData[p + 2] << 8) | ppmData[p + 3]) * inv65535;
-      const b = ((ppmData[p + 4] << 8) | ppmData[p + 5]) * inv65535;
-      // Gamma-compressed luminance helps MTB & ECC in dark shadows
-      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      gray[dstRow + x] = Math.sqrt(Math.max(0, lum));
-    }
-  }
-  return { data: gray, width: w, height: h };
-}
-
-function downsample2x(src, w, h) {
-  const nw = Math.floor(w / 2);
-  const nh = Math.floor(h / 2);
-  const dst = new Float32Array(nw * nh);
-  for (let y = 0; y < nh; y++) {
     const sy = y * 2;
-    for (let x = 0; x < nw; x++) {
+    const row0 = sy * img.width;
+    const row1 = (sy + 1) * img.width;
+    for (let x = 0; x < w; x++) {
       const sx = x * 2;
-      const i = sy * w + sx;
-      dst[y * nw + x] = 0.25 * (src[i] + src[i + 1] + src[i + w] + src[i + w + 1]);
+      out[y * w + x] =
+        0.25 *
+        (img.data[row0 + sx] +
+          img.data[row0 + sx + 1] +
+          img.data[row1 + sx] +
+          img.data[row1 + sx + 1]);
     }
   }
-  return { data: dst, width: nw, height: nh };
+  return { data: out, width: w, height: h };
 }
 
-function buildMTB(gray, w, h) {
-  // Fast histogram-based median (256 bins)
+function buildPyramid(img, levels) {
+  const pyr = [img];
+  for (let i = 1; i < levels; i++) {
+    const prev = pyr[i - 1];
+    if (prev.width < 64 || prev.height < 64) break;
+    pyr.push(downsample2x(prev));
+  }
+  return pyr;
+}
+
+function computeMedian(data) {
+  // Fast 256-bin histogram median
   const hist = new Uint32Array(256);
-  const n = w * h;
+  const n = data.length;
   for (let i = 0; i < n; i++) {
-    const bin = Math.min(255, Math.max(0, (gray[i] * 255) | 0));
+    const bin = Math.max(0, Math.min(255, (data[i] * 255) | 0));
     hist[bin]++;
   }
-  let acc = 0;
-  let medBin = 128;
   const half = n >> 1;
+  let acc = 0;
   for (let b = 0; b < 256; b++) {
     acc += hist[b];
-    if (acc >= half) {
-      medBin = b;
-      break;
-    }
+    if (acc >= half) return b / 255;
   }
-  const med = medBin / 255;
-  const tol = 0.02;
+  return 0.5;
+}
+
+function buildMTB(img, tol = 0.015) {
+  const med = computeMedian(img.data);
+  const n = img.data.length;
   const bits = new Uint8Array(n);
   const mask = new Uint8Array(n);
+
   for (let i = 0; i < n; i++) {
-    const v = gray[i];
+    const v = img.data[i];
     bits[i] = v > med ? 1 : 0;
     mask[i] = Math.abs(v - med) > tol ? 1 : 0;
   }
-  return { bits, mask };
+  return { bits, mask, width: img.width, height: img.height };
 }
 
-function alignCoarseMTB(refImg, srcImg, levels = 4) {
-  const refPyr = [refImg];
-  const srcPyr = [srcImg];
-  for (let l = 1; l < levels; l++) {
-    refPyr.push(downsample2x(refPyr[l - 1].data, refPyr[l - 1].width, refPyr[l - 1].height));
-    srcPyr.push(downsample2x(srcPyr[l - 1].data, srcPyr[l - 1].width, srcPyr[l - 1].height));
-  }
+function runPyramidMTB(refImg, movImg, levels = 4) {
+  const refPyr = buildPyramid(refImg, levels);
+  const movPyr = buildPyramid(movImg, levels);
 
   let tx = 0;
   let ty = 0;
 
-  for (let l = levels - 1; l >= 0; l--) {
+  for (let lvl = refPyr.length - 1; lvl >= 0; lvl--) {
     tx *= 2;
     ty *= 2;
-    const rL = refPyr[l];
-    const sL = srcPyr[l];
-    const rMTB = buildMTB(rL.data, rL.width, rL.height);
-    const sMTB = buildMTB(sL.data, sL.width, sL.height);
-    const w = rL.width;
-    const h = rL.height;
-    const pad = Math.max(4, Math.floor(Math.min(w, h) * 0.05));
 
+    const rMtb = buildMTB(refPyr[lvl]);
+    const mMtb = buildMTB(movPyr[lvl]);
+    const w = rMtb.width;
+    const h = rMtb.height;
+
+    // Wider search at coarsest level, +/-1 px refinement on finer levels
+    const radius = lvl === refPyr.length - 1 ? 4 : 1;
     let bestErr = Infinity;
-    let bestDx = 0;
-    let bestDy = 0;
+    let bestDx = tx;
+    let bestDy = ty;
 
-    for (let dy = -1; dy <= 1; dy++) {
-      for (let dx = -1; dx <= 1; dx++) {
-        const ox = tx + dx;
-        const oy = ty + dy;
+    const marginX = Math.max(4, Math.floor(w * 0.05));
+    const marginY = Math.max(4, Math.floor(h * 0.05));
+
+    for (let dy = -radius; dy <= radius; dy++) {
+      for (let dx = -radius; dx <= radius; dx++) {
+        const curTx = tx + dx;
+        const curTy = ty + dy;
         let err = 0;
-        let count = 0;
+        let valid = 0;
 
-        for (let y = pad; y < h - pad; y += 2) {
-          const sy = y + oy;
-          if (sy < 0 || sy >= h) continue;
+        for (let y = marginY; y < h - marginY; y++) {
+          const my = y + curTy;
+          if (my < 0 || my >= h) continue;
           const rRow = y * w;
-          const sRow = sy * w;
-          for (let x = pad; x < w - pad; x += 2) {
-            const sx = x + ox;
-            if (sx < 0 || sx >= w) continue;
-            const ri = rRow + x;
-            const si = sRow + sx;
-            if (rMTB.mask[ri] && sMTB.mask[si]) {
-              if (rMTB.bits[ri] !== sMTB.bits[si]) err++;
-              count++;
+          const mRow = my * w;
+
+          for (let x = marginX; x < w - marginX; x++) {
+            const mx = x + curTx;
+            if (mx < 0 || mx >= w) continue;
+
+            const rIdx = rRow + x;
+            const mIdx = mRow + mx;
+            if (rMtb.mask[rIdx] & mMtb.mask[mIdx]) {
+              err += rMtb.bits[rIdx] ^ mMtb.bits[mIdx];
+              valid++;
             }
           }
         }
-        const score = count > 50 ? err / count : Infinity;
-        if (score < bestErr) {
-          bestErr = score;
-          bestDx = dx;
-          bestDy = dy;
-        }
-      }
-    }
-    tx += bestDx;
-    ty += bestDy;
-  }
 
-  return { tx, ty };
-}
-
-function solve3x3(A, b) {
-  // Gaussian elimination with partial pivoting for 3x3 system
-  const M = [
-    [A[0], A[1], A[2], b[0]],
-    [A[3], A[4], A[5], b[1]],
-    [A[6], A[7], A[8], b[2]]
-  ];
-  for (let col = 0; col < 3; col++) {
-    let pivot = col;
-    for (let r = col + 1; r < 3; r++) {
-      if (Math.abs(M[r][col]) > Math.abs(M[pivot][col])) pivot = r;
-    }
-    if (Math.abs(M[pivot][col]) < 1e-12) return null;
-    if (pivot !== col) [M[col], M[pivot]] = [M[pivot], M[col]];
-    const diag = M[col][col];
-    for (let c = col; c < 4; c++) M[col][c] /= diag;
-    for (let r = 0; r < 3; r++) {
-      if (r === col) continue;
-      const f = M[r][col];
-      for (let c = col; c < 4; c++) M[r][c] -= f * M[col][c];
-    }
-  }
-  return [M[0][3], M[1][3], M[2][3]];
-}
-
-function refineECC(refImg, srcImg, initTx, initTy, maxIters = 15) {
-  const w = refImg.width;
-  const h = refImg.height;
-  const ref = refImg.data;
-  const src = srcImg.data;
-  const cx = w * 0.5;
-  const cy = h * 0.5;
-
-  // Precompute source spatial gradients
-  const gxArr = new Float32Array(w * h);
-  const gyArr = new Float32Array(w * h);
-  for (let y = 1; y < h - 1; y++) {
-    const row = y * w;
-    for (let x = 1; x < w - 1; x++) {
-      gxArr[row + x] = 0.5 * (src[row + x + 1] - src[row + x - 1]);
-      gyArr[row + x] = 0.5 * (src[row + w + x] - src[row - w + x]);
-    }
-  }
-
-  let tx = initTx;
-  let ty = initTy;
-  let theta = 0;
-  const margin = Math.max(12, Math.floor(Math.min(w, h) * 0.06));
-  const step = 2; // Sample every 2nd pixel on proxy for speed
-
-  for (let iter = 0; iter < maxIters; iter++) {
-    const cosT = Math.cos(theta);
-    const sinT = Math.sin(theta);
-
-    // Pass 1: compute means over valid (non-clipped) overlap
-    let sumR = 0, sumS = 0, count = 0;
-    for (let y = margin; y < h - margin; y += step) {
-      const dy = y - cy;
-      for (let x = margin; x < w - margin; x += step) {
-        const rv = ref[y * w + x];
-        if (rv < 0.08 || rv > 0.96) continue;
-        const dx = x - cx;
-        const sx = cosT * dx - sinT * dy + cx + tx;
-        const sy = sinT * dx + cosT * dy + cy + ty;
-        if (sx < 1 || sx >= w - 2 || sy < 1 || sy >= h - 2) continue;
-
-        const ix = sx | 0;
-        const iy = sy | 0;
-        const fx = sx - ix;
-        const fy = sy - iy;
-        const i00 = iy * w + ix;
-        const sv =
-          (1 - fx) * (1 - fy) * src[i00] +
-          fx * (1 - fy) * src[i00 + 1] +
-          (1 - fx) * fy * src[i00 + w] +
-          fx * fy * src[i00 + w + 1];
-
-        if (sv < 0.08 || sv > 0.96) continue;
-        sumR += rv;
-        sumS += sv;
-        count++;
-      }
-    }
-    if (count < 200) break;
-
-    const meanR = sumR / count;
-    const meanS = sumS / count;
-
-    // Pass 2: compute std deviations
-    let varR = 0, varS = 0;
-    for (let y = margin; y < h - margin; y += step) {
-      const dy = y - cy;
-      for (let x = margin; x < w - margin; x += step) {
-        const rv = ref[y * w + x];
-        if (rv < 0.08 || rv > 0.96) continue;
-        const dx = x - cx;
-        const sx = cosT * dx - sinT * dy + cx + tx;
-        const sy = sinT * dx + cosT * dy + cy + ty;
-        if (sx < 1 || sx >= w - 2 || sy < 1 || sy >= h - 2) continue;
-
-        const ix = sx | 0;
-        const iy = sy | 0;
-        const fx = sx - ix;
-        const fy = sy - iy;
-        const i00 = iy * w + ix;
-        const sv =
-          (1 - fx) * (1 - fy) * src[i00] +
-          fx * (1 - fy) * src[i00 + 1] +
-          (1 - fx) * fy * src[i00 + w] +
-          fx * fy * src[i00 + w + 1];
-
-        if (sv < 0.08 || sv > 0.96) continue;
-        const dr = rv - meanR;
-        const ds = sv - meanS;
-        varR += dr * dr;
-        varS += ds * ds;
-      }
-    }
-    const invStdR = 1 / Math.sqrt(varR + 1e-8);
-    const invStdS = 
+        const normErr = valid > 50 ? err / valid : Infinity;
+        if (normErr < bestErr) {
+          bestErr = normErr;
+          bestDx = curTx;
+          bestDy
