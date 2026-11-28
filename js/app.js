@@ -306,3 +306,11 @@ dngInput.addEventListener('change', async (e) => {
 
 syncSliderUI();
 log('App initialized (Milestone 2).');
+
+// Temporary diagnostic: prints exact import/syntax error
+Promise.all([
+  import('./align.js').then(() => log('OK: align.js')).catch((e) => log(`FAIL align.js: ${e.message}`)),
+  import('./tonemap.js').then(() => log('OK: tonemap.js')).catch((e) => log(`FAIL tonemap.js: ${e.message}`)),
+  fetch('./js/worker.js').then((r) => log(`worker.js HTTP ${r.status}`))
+]);
+
