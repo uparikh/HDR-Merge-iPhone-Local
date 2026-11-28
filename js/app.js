@@ -1,12 +1,44 @@
 const dngInput = document.getElementById('dngInput');
-const halfSizeToggle = document.getElementById('halfSizeToggle');
 const statusEl = document.getElementById('status');
-const previewCard = document.getElementById('previewCard');
+const progressWrap = document.getElementById('progressWrap');
+const progressBar = document.getElementById('progressBar');
+const editorSection = document.getElementById('editorSection');
 const previewCanvas = document.getElementById('previewCanvas');
-const metaGrid = document.getElementById('metaGrid');
-const metaJson = document.getElementById('metaJson');
+const resolutionBadge = document.getElementById('resolutionBadge');
+const bracketList = document.getElementById('bracketList');
+const exportJpgBtn = document.getElementById('exportJpgBtn');
+const resetSlidersBtn = document.getElementById('resetSlidersBtn');
 const logOutput = document.getElementById('logOutput');
 const clearLogBtn = document.getElementById('clearLogBtn');
+
+const modeButtons = document.querySelectorAll('.mode-btn');
+const sliders = {
+  exposure: document.getElementById('exposureSlider'),
+  highlights: document.getElementById('highlightsSlider'),
+  shadows: document.getElementById('shadowsSlider'),
+  contrast: document.getElementById('contrastSlider'),
+  vibrance: document.getElementById('vibranceSlider')
+};
+const sliderVals = {
+  exposure: document.getElementById('exposureVal'),
+  highlights: document.getElementById('highlightsVal'),
+  shadows: document.getElementById('shadowsVal'),
+  contrast: document.getElementById('contrastVal'),
+  vibrance: document.getElementById('vibranceVal')
+};
+
+const params = {
+  mode: 'mertens',
+  exposure: 0,
+  highlights: 0,
+  shadows: 0,
+  contrast: 10,
+  vibrance: 15
+};
+
+let isMerged = false;
+let isBusy = false;
+let renderTimer = null;
 
 function log(msg) {
   const time = new Date().toLocaleTimeString([], { hour12: false });
@@ -19,6 +51,29 @@ function setStatus(msg, isError = false) {
   statusEl.classList.toggle('error', isError);
 }
 
+function setProgress(pct, visible = true) {
+  progressWrap.classList.toggle('hidden', !visible);
+  progressBar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+}
+
+function syncSliderUI() {
+  sliders.exposure.value = params.exposure;
+  sliders.highlights.value = params.highlights;
+  sliders.shadows.value = params.shadows;
+  sliders.contrast.value = params.contrast;
+  sliders.vibrance.value = params.vibrance;
+
+  sliderVals.exposure.textContent = `${params.exposure >= 0 ? '+' : ''}${params.exposure.toFixed(2)} EV`;
+  sliderVals.highlights.textContent = `${params.highlights >= 0 ? '+' : ''}${params.highlights}`;
+  sliderVals.shadows.textContent = `${params.shadows >= 0 ? '+' : ''}${params.shadows}`;
+  sliderVals.contrast.textContent = `${params.contrast >= 0 ? '+' : ''}${params.contrast}`;
+  sliderVals.vibrance.textContent = `${params.vibrance >= 0 ? '+' : ''}${params.vibrance}`;
+
+  modeButtons.forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.mode === params.mode);
+  });
+}
+
 clearLogBtn.addEventListener('click', () => {
   logOutput.textContent = '';
 });
@@ -26,12 +81,14 @@ clearLogBtn.addEventListener('click', () => {
 const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
 
 worker.onerror = (e) => {
+  isBusy = false;
+  setProgress(0, false);
   const msg = e.message || 'Worker failed to load.';
   log(`WORKER ERROR: ${msg}`);
   setStatus(msg, true);
 };
 
-worker.onmessage = (event) => {
+worker.onmessage = async (event) => {
   const msg = event.data;
 
   if (msg.type === 'log') {
@@ -39,82 +96,213 @@ worker.onmessage = (event) => {
     return;
   }
 
-  if (msg.type === 'error') {
-    log(`ERROR: ${msg.message}`);
-    setStatus(`Decode failed: ${msg.message}`, true);
+  if (msg.type === 'progress') {
+    setProgress(msg.percent, true);
+    setStatus(msg.label);
     return;
   }
 
-  if (msg.type === 'decoded') {
-    const { width, height, rgba, metadata, timings } = msg;
-    previewCanvas.width = width;
-    previewCanvas.height = height;
-    const ctx = previewCanvas.getContext('2d');
-    ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
+  if (msg.type === 'error') {
+    isBusy = false;
+    exportJpgBtn.disabled = !isMerged;
+    setProgress(0, false);
+    log(`ERROR: ${msg.message}`);
+    setStatus(`Error: ${msg.message}`, true);
+    return;
+  }
 
-    renderMetadata(metadata, width, height, timings);
-    previewCard.classList.remove('hidden');
+  if (msg.type === 'merged') {
+    isBusy = false;
+    isMerged = true;
+    setProgress(100, false);
+    drawPreview(msg.rgba, msg.width, msg.height);
+    resolutionBadge.textContent = `${msg.fullWidth} × ${msg.fullHeight}`;
+    renderBracketSummary(msg.summary);
+    editorSection.classList.remove('hidden');
+    exportJpgBtn.disabled = false;
+    setStatus(`Merged ${msg.summary.length} brackets (${msg.fullWidth}×${msg.fullHeight}) in ${msg.totalSec}s.`);
+    return;
+  }
 
-    const sec = (timings.decodeMs / 1000).toFixed(2);
-    setStatus(`Decoded ${width} × ${height} in ${sec}s.`);
-    log(`Done in ${sec}s (total ${(timings.totalMs / 1000).toFixed(2)}s).`);
+  if (msg.type === 'preview') {
+    drawPreview(msg.rgba, msg.width, msg.height);
+    return;
+  }
+
+  if (msg.type === 'exportReady') {
+    try {
+      setStatus('Encoding JPEG...');
+      const blob = await encodeJpegBlob(msg.rgba, msg.width, msg.height, 0.94);
+      const fileName = `DJI_HDR_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.jpg`;
+      await shareOrDownload(blob, fileName);
+      setStatus(`Saved ${fileName} (${(blob.size / 1048576).toFixed(2)} MB).`);
+      log(`Exported ${fileName} (${(blob.size / 1048576).toFixed(2)} MB).`);
+    } catch (err) {
+      if (err.name !== 'AbortError') {
+        log(`SAVE ERROR: ${err.message}`);
+        setStatus(`Save failed: ${err.message}`, true);
+      } else {
+        setStatus('Save cancelled.');
+      }
+    } finally {
+      isBusy = false;
+      exportJpgBtn.disabled = false;
+      setProgress(0, false);
+    }
   }
 };
+
+function drawPreview(rgba, width, height) {
+  previewCanvas.width = width;
+  previewCanvas.height = height;
+  const ctx = previewCanvas.getContext('2d');
+  ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
+}
+
+function encodeJpegBlob(rgba, width, height, quality = 0.94) {
+  return new Promise((resolve, reject) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
+    canvas.toBlob(
+      (blob) => (blob ? resolve(blob) : reject(new Error('JPEG encoding failed.'))),
+      'image/jpeg',
+      quality
+    );
+  });
+}
+
+async function shareOrDownload(blob, fileName) {
+  const file = new File([blob], fileName, { type: 'image/jpeg' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    await navigator.share({
+      files: [file],
+      title: 'Drone HDR Merge'
+    });
+    return;
+  }
+
+  // Fallback for browsers without Web Share file support
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
 
 function formatShutter(shutter) {
   if (!shutter || shutter <= 0) return '—';
   return shutter < 1 ? `1/${Math.round(1 / shutter)}s` : `${shutter.toFixed(2)}s`;
 }
 
-function renderMetadata(meta, width, height, timings) {
-  const camera = [meta.make, meta.model].filter(Boolean).join(' ') || 'Unknown';
-  const items = [
-    ['Camera', camera],
-    ['Output Size', `${width} × ${height}`],
-    ['Shutter', formatShutter(meta.shutter)],
-    ['ISO', meta.isoSpeed ? `ISO ${Math.round(meta.isoSpeed)}` : '—'],
-    ['Aperture', meta.aperture ? `f/${Number(meta.aperture).toFixed(1)}` : '—'],
-    ['Decode Time', `${(timings.decodeMs / 1000).toFixed(2)}s`]
-  ];
-
-  metaGrid.innerHTML = items
+function renderBracketSummary(summary) {
+  bracketList.innerHTML = summary
     .map(
-      ([label, val]) => `
-        <div class="meta-item">
-          <div class="meta-label">${label}</div>
-          <div class="meta-val">${val}</div>
-        </div>`
+      (b) => `
+      <div class="bracket-row">
+        <div>
+          <strong>${b.evRel >= 0 ? '+' : ''}${b.evRel.toFixed(2)} EV</strong>
+          ${b.isRef ? '<span class="ref-pill">REF</span>' : ''}
+          <div class="bracket-sub">${formatShutter(b.shutter)} • ISO ${Math.round(b.iso)}</div>
+        </div>
+        <div class="bracket-align">
+          ${b.isRef ? 'Anchor' : `Δ(${b.tx.toFixed(1)}, ${b.ty.toFixed(1)})px • ${b.deg.toFixed(2)}°`}
+        </div>
+      </div>`
     )
     .join('');
-
-  metaJson.textContent = JSON.stringify(meta, null, 2);
 }
 
+function schedulePreviewRender() {
+  if (!isMerged || isBusy) return;
+  clearTimeout(renderTimer);
+  // Slightly longer debounce for Mertens pyramid so dragging stays responsive
+  const delay = params.mode === 'mertens' ? 140 : 40;
+  renderTimer = setTimeout(() => {
+    worker.postMessage({ type: 'renderPreview', params: { ...params } });
+  }, delay);
+}
+
+// Slider bindings
+Object.entries(sliders).forEach(([key, el]) => {
+  el.addEventListener('input', () => {
+    params[key] = parseFloat(el.value);
+    syncSliderUI();
+    schedulePreviewRender();
+  });
+});
+
+// Mode toggle bindings
+modeButtons.forEach((btn) => {
+  btn.addEventListener('click', () => {
+    params.mode = btn.dataset.mode;
+    syncSliderUI();
+    schedulePreviewRender();
+  });
+});
+
+resetSlidersBtn.addEventListener('click', () => {
+  params.exposure = 0;
+  params.highlights = 0;
+  params.shadows = 0;
+  params.contrast = 10;
+  params.vibrance = 15;
+  syncSliderUI();
+  schedulePreviewRender();
+});
+
+exportJpgBtn.addEventListener('click', () => {
+  if (!isMerged || isBusy) return;
+  isBusy = true;
+  exportJpgBtn.disabled = true;
+  worker.postMessage({ type: 'exportJpg', params: { ...params } });
+});
+
 dngInput.addEventListener('change', async (e) => {
-  const file = e.target.files?.[0];
-  if (!file) return;
+  const fileList = Array.from(e.target.files || []);
+  if (fileList.length === 0) return;
+
+  if (fileList.length < 2) {
+    setStatus('Please select 2 to 5 bracketed DNG files together.', true);
+    dngInput.value = '';
+    return;
+  }
+
+  if (fileList.length > 5) {
+    setStatus('Select up to 5 brackets at a time to stay within iPhone memory limits.', true);
+    dngInput.value = '';
+    return;
+  }
 
   try {
-    setStatus(`Reading ${file.name}...`);
-    log(`Selected: ${file.name} (${(file.size / 1048576).toFixed(1)} MB)`);
-    const buffer = await file.arrayBuffer();
+    isBusy = true;
+    isMerged = false;
+    exportJpgBtn.disabled = true;
+    setProgress(5, true);
+    setStatus(`Loading ${fileList.length} DNG files...`);
+    log(`Selected ${fileList.length} files: ${fileList.map((f) => f.name).join(', ')}`);
 
-    worker.postMessage(
-      {
-        type: 'decode',
-        fileName: file.name,
-        halfSize: halfSizeToggle.checked,
-        buffer
-      },
-      [buffer]
-    );
+    const files = [];
+    const transfers = [];
+    for (const f of fileList) {
+      const buffer = await f.arrayBuffer();
+      files.push({ name: f.name, buffer });
+      transfers.push(buffer);
+    }
+
+    worker.postMessage({ type: 'merge', files, params: { ...params } }, transfers);
   } catch (err) {
+    isBusy = false;
+    setProgress(0, false);
     log(`READ ERROR: ${err.message}`);
-    setStatus(`Could not read file: ${err.message}`, true);
+    setStatus(`Could not read files: ${err.message}`, true);
   } finally {
-    // Allow re-selecting the same file to re-test full vs. half size
     dngInput.value = '';
   }
 });
 
-log('App initialized.');
+syncSliderUI();
+log('App initialized (Milestone 2).');
