@@ -14,7 +14,14 @@ let state = {
   refMeta: null
 };
 
-// Fallback sRGB -> Linear LUT (used only if decoder ever falls back to 8-bit)
+// Lossless 16-bit BT.709 (LibRaw default gamma [2.222, 4.5]) -> Linear LUT (256 KB)
+const BT709_16_TO_LIN = new Float32Array(65536);
+for (let i = 0; i < 65536; i++) {
+  const v = i / 65535;
+  BT709_16_TO_LIN[i] = v < 0.081 ? v / 4.5 : Math.pow((v + 0.099) / 1.099, 2.2222222);
+}
+
+// Fallback 8-bit sRGB -> Linear LUT
 const SRGB_TO_LIN = new Float32Array(256);
 for (let i = 0; i < 256; i++) {
   const c = i / 255;
@@ -41,8 +48,8 @@ function postProgress(percent, label) {
 }
 
 /**
- * Extracts normalized [0..1] linear RGB Float32Array from a wlibraw image handle.
- * Uses true 16-bit linear output via toUint16Array() whenever available.
+ * Extracts true linear RGB Float32Array from a wlibraw image handle.
+ * Inverts LibRaw's default 16-bit BT.709 gamma losslessly via 65536-entry LUT.
  */
 function extractLinearRgb(imageHandle) {
   const width = imageHandle.width;
@@ -54,18 +61,16 @@ function extractLinearRgb(imageHandle) {
 
   if (bits === 16 && typeof imageHandle.toUint16Array === 'function') {
     const raw = imageHandle.toUint16Array();
-    const inv = 1 / 65535;
     for (let i = 0; i < n; i++) {
       const s = i * colors;
       const d = i * 3;
-      rgb[d] = raw[s] * inv;
-      rgb[d + 1] = raw[s + 1] * inv;
-      rgb[d + 2] = raw[s + 2] * inv;
+      rgb[d] = BT709_16_TO_LIN[raw[s]];
+      rgb[d + 1] = BT709_16_TO_LIN[raw[s + 1]];
+      rgb[d + 2] = BT709_16_TO_LIN[raw[s + 2]];
     }
     return { rgb, width, height, bits: 16 };
   }
 
-  // Fallback: 8-bit sRGB via toImageData(), linearized once
   const imgData = imageHandle.toImageData();
   const data = imgData.data;
   for (let i = 0; i < n; i++) {
@@ -78,13 +83,9 @@ function extractLinearRgb(imageHandle) {
   return { rgb, width: imgData.width, height: imgData.height, bits: 8 };
 }
 
-/**
- * Perceptual-space hat weight: trusts clean midtones in every bracket,
- * ignores clipped highlights in bright shots and deep read-noise in dark shots.
- */
 function exposureWeight(linLum, isDarkest, isBrightest) {
   if (linLum >= 0.94) return isDarkest ? 0.05 : 0;
-  if (linLum <= 0.0008) return isBrightest ? 0.05 : 0;
+  if (linLum <= 0.0005) return isBrightest ? 0.05 : 0;
   const p = Math.pow(linLum, 1 / 2.2);
   const d = (p - 0.5) / 0.28;
   return Math.exp(-0.5 * d * d) + 0.01;
@@ -127,7 +128,7 @@ function estimateEmpiricalRatio(refRgb, movRgb, w, h, t) {
     for (let x = step; x < w - step; x += step) {
       const i = (y * w + x) * 3;
       const rLum = 0.2126 * refRgb[i] + 0.7152 * refRgb[i + 1] + 0.0722 * refRgb[i + 2];
-      if (rLum < 0.04 || rLum > 0.65) continue;
+      if (rLum < 0.02 || rLum > 0.6) continue;
 
       const u = x - cx;
       const xp = cos * u - sin * v + cx + t.tx;
@@ -135,7 +136,7 @@ function estimateEmpiricalRatio(refRgb, movRgb, w, h, t) {
       if (!sampleLinearBilinear(movRgb, w, h, xp, yp, sample)) continue;
 
       const mLum = 0.2126 * sample[0] + 0.7152 * sample[1] + 0.0722 * sample[2];
-      if (mLum < 0.04 || mLum > 0.65) continue;
+      if (mLum < 0.02 || mLum > 0.6) continue;
 
       ratios.push(mLum / rLum);
     }
@@ -242,7 +243,7 @@ async function handleMerge(files, initialParams) {
     const fullH = refDecode.height;
     const numPixels = fullW * fullH;
 
-    postLog(`Full-res decode: ${fullW}×${fullH} (${refDecode.bits}-bit linear pipeline).`);
+    postLog(`Full-res decode: ${fullW}×${fullH} (${refDecode.bits}-bit linearized pipeline).`);
 
     const scaleX = fullW / proxyW;
     const scaleY = fullH / proxyH;
@@ -300,7 +301,7 @@ async function handleMerge(files, initialParams) {
       const invRatio = 1 / ratio;
 
       postLog(
-        `Bracket ${i + 1} (${it.evRel >= 0 ? '+' : ''}${it.evRel.toFixed(2)} EV): shift (${t.tx.toFixed(1)}, ${t.ty.toFixed(1)})px, rot ${((t.theta * 180) / Math.PI).toFixed(2)}°, gain ${ratio.toFixed(2)}x`
+        `Bracket ${i + 1} (${it.evRel >= 0 ? '+' : ''}${it.evRel.toFixed(2)} EV): shift (${t.tx.toFixed(1)}, ${t.ty.toFixed(1)})px, rot ${((t.theta * 180) / Math.PI).toFixed(2)}°, gain ${ratio.toFixed(2)}x (EXIF ${exifRatio.toFixed(2)}x, measured ${empRatio ? empRatio.toFixed(2) + 'x' : 'n/a'})`
       );
 
       const cos = Math.cos(t.theta);
@@ -331,7 +332,7 @@ async function handleMerge(files, initialParams) {
           const normB = sample[2] * invRatio;
 
           const rLum = 0.2126 * refRgb[idx] + 0.7152 * refRgb[idx + 1] + 0.0722 * refRgb[idx + 2];
-          if (rLum > 0.03 && rLum < 0.85) {
+          if (rLum > 0.02 && rLum < 0.85) {
             const normLum = mLum * invRatio;
             const relDiff = Math.abs(normLum - rLum) / (rLum + 0.04);
             if (relDiff > 0.5) {
@@ -424,13 +425,12 @@ function decodeFullLinear(wlibraw, item, logStats = false) {
   try {
     const bytes = new Uint8Array(item.buffer);
     fh = wlibraw.open(bytes);
-    // Request true 16-bit linear RGB (no auto-brightening, linear gamma)
+    // Request 16-bit output; LibRaw applies default BT.709 gamma which we invert via 16-bit LUT
     ih = fh.decode({
       halfSize: false,
       useCameraWb: true,
       outputBps: 16,
-      noAutoBright: true,
-      gamma: [1, 1]
+      noAutoBright: true
     });
     const out = extractLinearRgb(ih);
     if (logStats) {
@@ -445,7 +445,7 @@ function decodeFullLinear(wlibraw, item, logStats = false) {
         cnt++;
       }
       postLog(
-        `16-bit check: bits=${ih.bits}, colors=${ih.colors}, mean=${(sum / cnt).toFixed(4)}, max=${maxV.toFixed(4)}`
+        `16-bit linear check: bits=${ih.bits}, linearMean=${(sum / cnt).toFixed(4)}, max=${maxV.toFixed(4)}`
       );
     }
     return out;
