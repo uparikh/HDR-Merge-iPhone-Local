@@ -12,8 +12,9 @@
 <body>
   <header>
     <h1>Drone HDR Merge</h1>
-    <span class="badge">M2 • HDR + JPG</span>
+    <span class="badge">M3 • JPG + DNG</span>
   </header>
+
 
   <main>
     <section class="card controls">
@@ -66,9 +67,13 @@
       </div>
 
       <div class="action-row">
-        <button id="resetSlidersBtn" type="button" class="secondary-btn">Reset</button>
         <button id="exportJpgBtn" type="button" class="primary-btn" disabled>Save Full-Res JPG</button>
+        <button id="exportDngBtn" type="button" class="primary-btn" disabled>Save 16-bit DNG</button>
       </div>
+      <div style="margin-top: 8px;">
+        <button id="resetSlidersBtn" type="button" class="secondary-btn" style="width: 100%;">Reset Sliders</button>
+      </div>
+
 
       <details class="brackets-details">
         <summary>Bracket EV & Alignment Report</summary>
