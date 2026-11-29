@@ -88,7 +88,6 @@ function rollOffLuminance(x) {
 function filmicSCurve(x, strength) {
   const c = x < 0 ? 0 : x > 1 ? 1 : x;
   if (strength === 0) return c;
-  // Smoothstep blend: 3c^2 - 2c^3 has zero slope at 0 and 1, steeper midtones
   const s = c * c * (3 - 2 * c);
   return c + (s - c) * strength;
 }
@@ -141,13 +140,11 @@ function computePercentiles(arr, lowFrac, highFrac) {
  * while lifting muted foliage greens and sky blues).
  */
 function finishColor(r, g, b, contrast, vibrance) {
-  // Subtle baseline filmic S-curve (0.22) + user contrast slider
   const sStrength = Math.max(-0.4, Math.min(0.85, 0.22 + (contrast / 100) * 0.85));
   r = filmicSCurve(r, sStrength);
   g = filmicSCurve(g, sStrength);
   b = filmicSCurve(b, sStrength);
 
-  // Baseline vibrance boost (+18%) to compensate for raw camera matrix neutrality + user slider
   const vibTotal = 0.18 + (vibrance / 100) * 0.9;
   if (Math.abs(vibTotal) > 1e-4) {
     const maxC = Math.max(r, g, b);
@@ -174,8 +171,8 @@ function finishColor(r, g, b, contrast, vibrance) {
 function toneMapGuidedFilmic(hdrRgb, width, height, params) {
   const n = width * height;
   const expEv = params.exposure || 0;
-  const shAmt = (params.shadows || 0) / 100;     // -1..1
-  const hiAmt = (params.highlights || 0) / 100;  // -1..1
+  const shAmt = (params.shadows || 0) / 100;
+  const hiAmt = (params.highlights || 0) / 100;
   const contrast = params.contrast || 0;
   const vibrance = params.vibrance || 0;
 
@@ -218,13 +215,11 @@ function toneMapGuidedFilmic(hdrRgb, width, height, params) {
   const { low: bLow, high: bHigh } = computePercentiles(baseSample, 0.01, 0.995);
   const span = Math.max(0.45, bHigh - bLow);
 
-  // Target display log10 range:
-  //   -1.95 (~0.011 linear -> rich black floor) to +0.10 (~1.26 linear -> smooth shoulder)
   const targetLow = -1.95;
   const targetHigh = 0.10;
   const targetSpan = targetHigh - targetLow;
   const expShiftLog10 = expEv * 0.30103;
-  const detailGain = 1.25; // Crisp rock, foliage, and cloud micro-contrast
+  const detailGain = 1.25;
 
   // 4. Reconstruct compressed HDR luminance & preserve full linear RGB chromaticity
   const rgba = new Uint8ClampedArray(n * 4);
@@ -263,16 +258,12 @@ function toneMapGuidedFilmic(hdrRgb, width, height, params) {
       const base = a * L + b;
       const detail = L - base;
 
-      // Normalized position u in [0..1]
       const uRaw = (base - bLow) / span;
       const u = uRaw < 0 ? 0 : uRaw > 1 ? 1 : uRaw;
 
-      // Concave HDR shadow-lift curve (u^0.72) lifts dark cliffs/trees naturally into
-      // midtones while keeping u=0 anchored to deep black and u=1 held in highlights
       const uShaped = uRaw <= 0 ? uRaw : uRaw >= 1 ? uRaw : Math.pow(u, 0.72);
       let baseOut = targetLow + uShaped * targetSpan;
 
-      // User Shadows & Highlights sliders
       if (shAmt !== 0) {
         const shWeight = (1 - u) * (1 - u);
         baseOut += shAmt * 0.65 * shWeight;
@@ -285,18 +276,16 @@ function toneMapGuidedFilmic(hdrRgb, width, height, params) {
       const logOut = baseOut + detail * detailGain + expShiftLog10;
       const lumOut = rollOffLuminance(Math.pow(10, logOut));
 
-      // Scale original linear RGB by luminance gain (100% chroma preservation, no 0.78 washout)
       const idx = pIdx * 3;
       const gain = lumOut / baseLum[pIdx];
       let sr = hdrRgb[idx] * gain;
       let sg = hdrRgb[idx + 1] * gain;
       let sb = hdrRgb[idx + 2] * gain;
 
-      // Highlight-preserving gamut roll-off: only desaturate channels that actually exceed 1.0
       const maxCh = Math.max(sr, sg, sb);
       if (maxCh > 1.0) {
         const excess = maxCh - 1.0;
-        const blend = excess / (excess + 0.6); // gentle path to white only at sun core
+        const blend = excess / (excess + 0.6);
         const invMax = 1 / maxCh;
         sr = sr * invMax * (1 - blend) + blend;
         sg = sg * invMax * (1 - blend) + blend;
@@ -307,7 +296,7 @@ function toneMapGuidedFilmic(hdrRgb, width, height, params) {
       const g = linearToSrgb(sg);
       const bl = linearToSrgb(sb);
 
-      const [fr, fg, fb] = finishColor(r, g, b, contrast, vibrance);
+      const [fr, fg, fb] = finishColor(r, g, bl, contrast, vibrance);
       const o = pIdx * 4;
       rgba[o] = (fr * 255 + 0.5) | 0;
       rgba[o + 1] = (fg * 255 + 0.5) | 0;
