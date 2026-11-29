@@ -1,7 +1,7 @@
 import { initWLibraw } from 'https://cdn.jsdelivr.net/npm/@wasmedia/wlibraw@0.2.0/dist/index.js';
 import { buildGrayProxy, alignToReference, computeOverlapCrop } from './align.js';
-import { buildPreviewHdr, toneMapBuffer } from './tonemap.js';
-import { encodeLinearDng, extractDngLensTags } from './dng-writer.js';
+import { buildPreviewHdr, buildOriginalPreviewRgba, toneMapBuffer } from './tonemap.js';
+import { encodeLinearDng, extractDngLensTags, parseOpcodeList3GainMaps } from './dng-writer.js';
 
 let wlibrawPromise = null;
 
@@ -13,7 +13,8 @@ let state = {
   previewW: 0,
   previewH: 0,
   refMeta: null,
-  refLensTags: null
+  refLensTags: null,
+  gainCtx: null
 };
 
 // Lossless 16-bit BT.709 (LibRaw default gamma [2.222, 4.5]) -> Linear LUT (256 KB)
@@ -81,12 +82,58 @@ function extractLinearRgb(imageHandle) {
   return { rgb, width: imgData.width, height: imgData.height, bits: 8 };
 }
 
-function exposureWeight(linLum, isDarkest, isBrightest) {
-  if (linLum >= 0.94) return isDarkest ? 0.05 : 0;
-  if (linLum <= 0.0005) return isBrightest ? 0.05 : 0;
-  const p = Math.pow(linLum, 1 / 2.2);
-  const d = (p - 0.5) / 0.28;
-  return Math.exp(-0.5 * d * d) + 0.01;
+/**
+ * Photon-noise SNR weighting: weights by exposure ratio squared while smoothly
+ * rolling off any pixel approaching saturation on its maximum color channel.
+ */
+function snrWeight(maxCh, linLum, ratioSq, isDarkest, isBrightest) {
+  if (maxCh >= 0.96) return isDarkest ? 1e-4 : 0;
+
+  let hlFade = 1.0;
+  if (maxCh > 0.80) {
+    const t = (0.96 - maxCh) / 0.16;
+    hlFade = t * t * (3 - 2 * t);
+  }
+
+  let shFade = 1.0;
+  if (!isBrightest && linLum < 0.0025) {
+    shFade = Math.max(0.15, linLum / 0.0025);
+  }
+
+  return ratioSq * hlFade * shFade + (isDarkest ? 1e-5 : 0);
+}
+
+/**
+ * Builds a fast 2x downsampled luminance patch map (~12 MB at 12MP) for neighborhood de-ghosting.
+ */
+function buildHalfLumPatch(rgb, w, h) {
+  const hw = Math.max(1, w >> 1);
+  const hh = Math.max(1, h >> 1);
+  const out = new Float32Array(hw * hh);
+
+  for (let y = 0; y < hh; y++) {
+    const sy0 = Math.min(h - 1, y * 2);
+    const sy1 = Math.min(h - 1, sy0 + 1);
+    const r0 = sy0 * w;
+    const r1 = sy1 * w;
+    const outRow = y * hw;
+
+    for (let x = 0; x < hw; x++) {
+      const sx0 = Math.min(w - 1, x * 2);
+      const sx1 = Math.min(w - 1, sx0 + 1);
+
+      const i0 = (r0 + sx0) * 3;
+      const i1 = (r0 + sx1) * 3;
+      const i2 = (r1 + sx0) * 3;
+      const i3 = (r1 + sx1) * 3;
+
+      const r = (rgb[i0] + rgb[i1] + rgb[i2] + rgb[i3]) * 0.25;
+      const g = (rgb[i0 + 1] + rgb[i1 + 1] + rgb[i2 + 1] + rgb[i3 + 1]) * 0.25;
+      const b = (rgb[i0 + 2] + rgb[i1 + 2] + rgb[i2 + 2] + rgb[i3 + 2]) * 0.25;
+      out[outRow + x] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+  }
+  return { data: out, width: hw, height: hh };
 }
 
 function sampleLinearBilinear(rgb, w, h, x, y, out3) {
@@ -112,7 +159,7 @@ function sampleLinearBilinear(rgb, w, h, x, y, out3) {
   return true;
 }
 
-function estimateEmpiricalRatio(refRgb, movRgb, w, h, t) {
+function estimateEmpiricalRatio(refLum, movRgb, w, h, t) {
   const cx = w * 0.5;
   const cy = h * 0.5;
   const cos = Math.cos(t.theta);
@@ -123,9 +170,9 @@ function estimateEmpiricalRatio(refRgb, movRgb, w, h, t) {
   const step = Math.max(8, Math.floor(Math.min(w, h) / 48));
   for (let y = step; y < h - step; y += step) {
     const v = y - cy;
+    const row = y * w;
     for (let x = step; x < w - step; x += step) {
-      const i = (y * w + x) * 3;
-      const rLum = 0.2126 * refRgb[i] + 0.7152 * refRgb[i + 1] + 0.0722 * refRgb[i + 2];
+      const rLum = refLum[row + x];
       if (rLum < 0.02 || rLum > 0.6) continue;
 
       const u = x - cx;
@@ -166,6 +213,7 @@ async function handleMerge(files, initialParams) {
     state.hdrRgb = null;
     state.previewHdr = null;
     state.refLensTags = null;
+    state.gainCtx = null;
 
     const wlibraw = await getWLibraw();
     const count = files.length;
@@ -216,10 +264,11 @@ async function handleMerge(files, initialParams) {
       `Sorted ${count} brackets. Reference: ${refItem.name} (1/${Math.round(1 / refItem.shutter)}s, ISO ${Math.round(refItem.iso)}).`
     );
 
-    // Extract DJI OpcodeList3 & camera tags from reference DNG before freeing its raw buffer
+    // Extract DJI OpcodeList3 & parse GainMaps for in-app JPG vignette correction
     const refLensTags = extractDngLensTags(refItem.buffer);
+    const gainMaps = parseOpcodeList3GainMaps(refLensTags.opcodeList3);
     postLog(
-      `Reference DNG lens tags: OpcodeList3=${refLensTags.opcodeList3 ? refLensTags.opcodeList3.byteLength + 'B' : 'none'}, OpcodeList2=${refLensTags.opcodeList2Bytes}B, Model="${refLensTags.uniqueCameraModel || refLensTags.model || 'n/a'}"`
+      `Lens tags: OpcodeList3=${refLensTags.opcodeList3 ? refLensTags.opcodeList3.byteLength + 'B' : 'none'}, parsed ${gainMaps.length} GainMap(s).`
     );
 
     // PASS 2: Align proxies to reference
@@ -243,14 +292,12 @@ async function handleMerge(files, initialParams) {
     const proxyH = refItem.proxy.height;
     items.forEach((it) => { it.proxy = null; });
 
-    // PASS 3: Streaming Full-Res 16-bit Linear Decode & Radiance Merge
+    // PASS 3: Streaming Full-Res 16-bit Linear Decode & SNR Radiance Merge
     postProgress(48, 'Decoding reference frame (16-bit linear)...');
     let refDecode = decodeFullLinear(wlibraw, refItem, true);
     const fullW = refDecode.width;
     const fullH = refDecode.height;
     const numPixels = fullW * fullH;
-
-    postLog(`Full-res decode: ${fullW}×${fullH} (${refDecode.bits}-bit linearized pipeline).`);
 
     const scaleX = fullW / proxyW;
     const scaleY = fullH / proxyH;
@@ -262,32 +309,69 @@ async function handleMerge(files, initialParams) {
     }));
 
     const crop = computeOverlapCrop(fullW, fullH, transforms, 2);
+    const gainCtx = {
+      gainMaps,
+      cropX: crop.x,
+      cropY: crop.y,
+      cropW: crop.width,
+      cropH: crop.height,
+      fullW,
+      fullH
+    };
     postLog(
       `Overlap crop: ${crop.width}×${crop.height} (trimmed ${fullW - crop.width}px W, ${fullH - crop.height}px H).`
     );
 
+    // Build pixel-aligned Before/After original preview BEFORE freeing refRgb (~97 MB RAM saved!)
+    const prevScale = Math.min(1, 1000 / Math.max(crop.width, crop.height));
+    const targetPrevW = Math.max(64, Math.round(crop.width * prevScale));
+    const targetPrevH = Math.max(64, Math.round(crop.height * prevScale));
+    const origPreviewRgba = buildOriginalPreviewRgba(
+      refDecode.rgb,
+      fullW,
+      fullH,
+      crop,
+      targetPrevW,
+      targetPrevH,
+      gainCtx
+    );
+
+    // Build compact luminance + 2x patch map for de-ghosting, then release full refRgb
+    const refPatch = buildHalfLumPatch(refDecode.rgb, fullW, fullH);
+    const refLum = new Float32Array(numPixels);
     const hdrRgb = new Float32Array(numPixels * 3);
     const hdrWeight = new Float32Array(numPixels);
 
     const refRgb = refDecode.rgb;
+    const refIsDarkest = refIdx === 0;
+    const refIsBrightest = refIdx === count - 1;
+
     for (let i = 0; i < numPixels; i++) {
       const idx = i * 3;
       const r = refRgb[idx];
       const g = refRgb[idx + 1];
       const b = refRgb[idx + 2];
       const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      const w = exposureWeight(lum, refIdx === 0, refIdx === count - 1);
+      const maxCh = r > g ? (r > b ? r : b) : g > b ? g : b;
+      const w = snrWeight(maxCh, lum, 1.0, refIsDarkest, refIsBrightest);
 
+      refLum[i] = lum;
       hdrRgb[idx] = r * w;
       hdrRgb[idx + 1] = g * w;
       hdrRgb[idx + 2] = b * w;
       hdrWeight[i] = w;
     }
+
+    // Free reference RGB (145 MB) & raw buffer immediately
+    refDecode = null;
     refItem.buffer = null;
 
     const cx = fullW * 0.5;
     const cy = fullH * 0.5;
     const sample = new Float32Array(3);
+    const refPatchData = refPatch.data;
+    const patchW = refPatch.width;
+    const patchH = refPatch.height;
     let mergedDone = 1;
 
     for (let i = 0; i < count; i++) {
@@ -302,15 +386,18 @@ async function handleMerge(files, initialParams) {
       it.buffer = null;
 
       const exifRatio = Math.pow(2, it.evRel);
-      const empRatio = estimateEmpiricalRatio(refRgb, decoded.rgb, fullW, fullH, t);
+      const empRatio = estimateEmpiricalRatio(refLum, decoded.rgb, fullW, fullH, t);
       const ratio =
         empRatio && Math.abs(Math.log2(empRatio / exifRatio)) > 0.35 ? empRatio : exifRatio;
       const invRatio = 1 / ratio;
+      const ratioSq = ratio * ratio;
 
       postLog(
-        `Bracket ${i + 1} (${it.evRel >= 0 ? '+' : ''}${it.evRel.toFixed(2)} EV): shift (${t.tx.toFixed(1)}, ${t.ty.toFixed(1)})px, rot ${((t.theta * 180) / Math.PI).toFixed(2)}°, gain ${ratio.toFixed(2)}x (EXIF ${exifRatio.toFixed(2)}x, measured ${empRatio ? empRatio.toFixed(2) + 'x' : 'n/a'})`
+        `Bracket ${i + 1} (${it.evRel >= 0 ? '+' : ''}${it.evRel.toFixed(2)} EV): shift (${t.tx.toFixed(1)}, ${t.ty.toFixed(1)})px, rot ${((t.theta * 180) / Math.PI).toFixed(2)}°, gain ${ratio.toFixed(2)}x`
       );
 
+      const movPatch = buildHalfLumPatch(decoded.rgb, fullW, fullH);
+      const movPatchData = movPatch.data;
       const cos = Math.cos(t.theta);
       const sin = Math.sin(t.theta);
       const isDarkest = i === 0;
@@ -320,6 +407,7 @@ async function handleMerge(files, initialParams) {
       for (let y = crop.y; y < crop.y + crop.height; y++) {
         const v = y - cy;
         const rowOffset = y * fullW;
+        const pyRow = Math.min(patchH - 1, y >> 1) * patchW;
 
         for (let x = crop.x; x < crop.x + crop.width; x++) {
           const u = x - cx;
@@ -328,34 +416,39 @@ async function handleMerge(files, initialParams) {
 
           if (!sampleLinearBilinear(movRgb, fullW, fullH, xp, yp, sample)) continue;
 
-          const mLum = 0.2126 * sample[0] + 0.7152 * sample[1] + 0.0722 * sample[2];
-          let w = exposureWeight(mLum, isDarkest, isBrightest);
+          const sr = sample[0];
+          const sg = sample[1];
+          const sb = sample[2];
+          const mLum = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+          const maxCh = sr > sg ? (sr > sb ? sr : sb) : sg > sb ? sg : sb;
+
+          let w = snrWeight(maxCh, mLum, ratioSq, isDarkest, isBrightest);
           if (w <= 0) continue;
 
           const pIdx = rowOffset + x;
-          const idx = pIdx * 3;
-          const normR = sample[0] * invRatio;
-          const normG = sample[1] * invRatio;
-          const normB = sample[2] * invRatio;
+          const rLum = refLum[pIdx];
 
-          const rLum = 0.2126 * refRgb[idx] + 0.7152 * refRgb[idx + 1] + 0.0722 * refRgb[idx + 2];
-          if (rLum > 0.02 && rLum < 0.85) {
-            const normLum = mLum * invRatio;
-            const relDiff = Math.abs(normLum - rLum) / (rLum + 0.04);
-            if (relDiff > 0.5) {
-              w *= Math.exp(-3.0 * (relDiff - 0.5));
+          // Neighborhood patch de-ghosting: suppresses real motion (clouds/branches/cars)
+          // while keeping random sensor noise intact
+          if (rLum > 0.025 && rLum < 0.82) {
+            const refP = refPatchData[pyRow + Math.min(patchW - 1, x >> 1)];
+            const mpx = Math.max(0, Math.min(patchW - 1, (xp * 0.5) | 0));
+            const mpy = Math.max(0, Math.min(patchH - 1, (yp * 0.5) | 0));
+            const movP = movPatchData[mpy * patchW + mpx] * invRatio;
+            const patchDiff = Math.abs(movP - refP) / (refP + 0.035);
+            if (patchDiff > 0.35) {
+              w *= Math.exp(-4.0 * (patchDiff - 0.35));
             }
           }
 
-          hdrRgb[idx] += normR * w;
-          hdrRgb[idx + 1] += normG * w;
-          hdrRgb[idx + 2] += normB * w;
+          const idx = pIdx * 3;
+          hdrRgb[idx] += sr * invRatio * w;
+          hdrRgb[idx + 1] += sg * invRatio * w;
+          hdrRgb[idx + 2] += sb * invRatio * w;
           hdrWeight[pIdx] += w;
         }
       }
     }
-
-    refDecode = null;
 
     // PASS 4: Normalize & Crop
     postProgress(88, 'Finalizing HDR buffer & rendering preview...');
@@ -388,13 +481,20 @@ async function handleMerge(files, initialParams) {
     state.height = ch;
     state.refMeta = refItem.meta;
     state.refLensTags = refLensTags;
+    state.gainCtx = gainCtx;
 
     const preview = buildPreviewHdr(finalHdr, cw, ch, 1000);
     state.previewHdr = preview.data;
     state.previewW = preview.width;
     state.previewH = preview.height;
 
-    const rgba = toneMapBuffer(state.previewHdr, state.previewW, state.previewH, initialParams);
+    const rgba = toneMapBuffer(
+      state.previewHdr,
+      state.previewW,
+      state.previewH,
+      initialParams,
+      state.gainCtx
+    );
     const totalSec = ((performance.now() - tStart) / 1000).toFixed(1);
 
     const summary = items.map((it, idx) => ({
@@ -417,10 +517,11 @@ async function handleMerge(files, initialParams) {
         fullWidth: cw,
         fullHeight: ch,
         rgba,
+        origRgba: origPreviewRgba,
         summary,
         totalSec
       },
-      [rgba.buffer]
+      [rgba.buffer, origPreviewRgba.buffer]
     );
   } catch (err) {
     self.postMessage({ type: 'error', message: err?.message || String(err) });
@@ -433,27 +534,17 @@ function decodeFullLinear(wlibraw, item, logStats = false) {
   try {
     const bytes = new Uint8Array(item.buffer);
     fh = wlibraw.open(bytes);
+    // Request 16-bit output with LibRaw highlight blend mode (highlight: 2)
     ih = fh.decode({
       halfSize: false,
       useCameraWb: true,
       outputBps: 16,
-      noAutoBright: true
+      noAutoBright: true,
+      highlight: 2
     });
     const out = extractLinearRgb(ih);
     if (logStats) {
-      let sum = 0;
-      let maxV = 0;
-      const step = Math.max(1, Math.floor(out.rgb.length / 30000));
-      let cnt = 0;
-      for (let i = 0; i < out.rgb.length; i += step) {
-        const v = out.rgb[i];
-        sum += v;
-        if (v > maxV) maxV = v;
-        cnt++;
-      }
-      postLog(
-        `16-bit linear check: bits=${ih.bits}, linearMean=${(sum / cnt).toFixed(4)}, max=${maxV.toFixed(4)}`
-      );
+      postLog(`Full-res decode: ${out.width}×${out.height} (${out.bits}-bit linearized SNR pipeline).`);
     }
     return out;
   } finally {
@@ -466,7 +557,13 @@ function handleRenderPreview(params) {
   if (!state.previewHdr) return;
   try {
     const t0 = performance.now();
-    const rgba = toneMapBuffer(state.previewHdr, state.previewW, state.previewH, params);
+    const rgba = toneMapBuffer(
+      state.previewHdr,
+      state.previewW,
+      state.previewH,
+      params,
+      state.gainCtx
+    );
     const ms = Math.round(performance.now() - t0);
     self.postMessage(
       {
@@ -487,10 +584,16 @@ function handleExportJpg(params) {
   if (!state.hdrRgb) return;
   try {
     const t0 = performance.now();
-    postProgress(92, `Rendering full ${state.width}×${state.height} JPG...`);
-    const rgba = toneMapBuffer(state.hdrRgb, state.width, state.height, params);
+    postProgress(92, `Rendering full ${state.width}×${state.height} Pro JPG...`);
+    const rgba = toneMapBuffer(
+      state.hdrRgb,
+      state.width,
+      state.height,
+      params,
+      state.gainCtx
+    );
     const sec = ((performance.now() - t0) / 1000).toFixed(2);
-    postLog(`Full-res tone-map completed in ${sec}s.`);
+    postLog(`Full-res Pro JPG tone-map completed in ${sec}s.`);
     self.postMessage(
       {
         type: 'exportReady',
