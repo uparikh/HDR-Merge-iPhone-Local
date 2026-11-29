@@ -1,7 +1,7 @@
 /**
- * 16-bit Uncompressed Linear DNG (v1.4) Binary Encoder
- * Packs a Linear sRGB (D65) Float32 HDR buffer into a standards-compliant
- * Linear DNG with BaselineExposure highlight preservation for Lightroom & Apple Photos.
+ * 16-bit Uncompressed Linear DNG (v1.4) Binary Encoder + Reference Lens-Tag Reader
+ * - Extracts DJI OpcodeList3 (Tag 51022) & camera identity from IFD0 / SubIFDs
+ * - Packs a Linear sRGB (D65) Float32 HDR buffer into a standards-compliant Linear DNG
  */
 
 const TYPE_BYTE = 1;
@@ -9,6 +9,7 @@ const TYPE_ASCII = 2;
 const TYPE_SHORT = 3;
 const TYPE_LONG = 4;
 const TYPE_RATIONAL = 5;
+const TYPE_UNDEFINED = 7;
 const TYPE_SRATIONAL = 10;
 
 // Standard CIE XYZ (D65) -> Linear sRGB (D65) 3x3 matrix
@@ -19,9 +20,102 @@ const XYZ_D65_TO_SRGB = [
 ];
 
 /**
+ * Scans IFD0 and all SubIFDs of a reference DJI DNG ArrayBuffer to extract
+ * OpcodeList3 (Tag 51022: post-demosaic GainMap vignette & distortion opcodes)
+ * and exact camera model strings.
+ */
+export function extractDngLensTags(arrayBuffer) {
+  const result = {
+    opcodeList3: null,
+    opcodeList2Bytes: 0,
+    make: null,
+    model: null,
+    uniqueCameraModel: null
+  };
+
+  if (!arrayBuffer || arrayBuffer.byteLength < 16) return result;
+
+  const view = new DataView(arrayBuffer);
+  const u8 = new Uint8Array(arrayBuffer);
+
+  // Check TIFF byte order ("II" = little-endian, "MM" = big-endian)
+  const b0 = u8[0];
+  const b1 = u8[1];
+  let le;
+  if (b0 === 0x49 && b1 === 0x49) le = true;
+  else if (b0 === 0x4d && b1 === 0x4d) le = false;
+  else return result;
+
+  if (view.getUint16(2, le) !== 42) return result;
+
+  const firstIfd = view.getUint32(4, le);
+  const queue = [firstIfd];
+  const visited = new Set();
+
+  while (queue.length > 0) {
+    const ifdOff = queue.shift();
+    if (!ifdOff || visited.has(ifdOff) || ifdOff + 2 > arrayBuffer.byteLength) continue;
+    visited.add(ifdOff);
+
+    const numEntries = view.getUint16(ifdOff, le);
+    const endOfEntries = ifdOff + 2 + numEntries * 12;
+    if (endOfEntries > arrayBuffer.byteLength) continue;
+
+    for (let i = 0; i < numEntries; i++) {
+      const entryOff = ifdOff + 2 + i * 12;
+      const tagId = view.getUint16(entryOff, le);
+      const type = view.getUint16(entryOff + 2, le);
+      const count = view.getUint32(entryOff + 4, le);
+      const byteSize = getTagByteSize(type, count);
+      const valOff = byteSize <= 4 ? entryOff + 8 : view.getUint32(entryOff + 8, le);
+
+      if (valOff + byteSize > arrayBuffer.byteLength) continue;
+
+      // SubIFDs (Tag 330): DJI stores full-res RAW & OpcodeList3 inside a SubIFD
+      if (tagId === 330 && (type === TYPE_LONG || type === 13)) {
+        for (let k = 0; k < count; k++) {
+          const subOff = view.getUint32(valOff + k * 4, le);
+          if (subOff && !visited.has(subOff)) queue.push(subOff);
+        }
+      } else if (tagId === 51022 && byteSize > 0) {
+        // OpcodeList3: copy raw big-endian opcode payload verbatim
+        result.opcodeList3 = new Uint8Array(arrayBuffer.slice(valOff, valOff + byteSize));
+      } else if (tagId === 51009 && byteSize > 0) {
+        // Track OpcodeList2 size for diagnostics only (Bayer-domain, not copied to RGB Linear DNG)
+        result.opcodeList2Bytes = byteSize;
+      } else if (tagId === 271 && type === TYPE_ASCII && !result.make) {
+        result.make = readAscii(u8, valOff, count);
+      } else if (tagId === 272 && type === TYPE_ASCII && !result.model) {
+        result.model = readAscii(u8, valOff, count);
+      } else if (tagId === 50708 && type === TYPE_ASCII && !result.uniqueCameraModel) {
+        result.uniqueCameraModel = readAscii(u8, valOff, count);
+      }
+    }
+
+    // Follow chained IFDs if present
+    if (endOfEntries + 4 <= arrayBuffer.byteLength) {
+      const nextIfd = view.getUint32(endOfEntries, le);
+      if (nextIfd && !visited.has(nextIfd)) queue.push(nextIfd);
+    }
+  }
+
+  return result;
+}
+
+function readAscii(u8, offset, count) {
+  let str = '';
+  for (let i = 0; i < count; i++) {
+    const ch = u8[offset + i];
+    if (ch === 0) break;
+    str += String.fromCharCode(ch);
+  }
+  return str.trim();
+}
+
+/**
  * Encodes hdrRgb (Float32Array, length = width * height * 3) into a 16-bit Linear DNG ArrayBuffer.
  */
-export function encodeLinearDng(hdrRgb, width, height, meta = {}) {
+export function encodeLinearDng(hdrRgb, width, height, meta = {}, lensTags = null) {
   const numSamples = width * height * 3;
 
   // 1. Find peak value so highlights > 1.0 are preserved via BaselineExposure
@@ -30,46 +124,60 @@ export function encodeLinearDng(hdrRgb, width, height, meta = {}) {
     const v = hdrRgb[i];
     if (v > peak && Number.isFinite(v)) peak = v;
   }
-  // Cap extreme hot-pixel outliers at 16.0 (+4 EV above ref white)
   const scale = Math.min(16.0, Math.max(1.0, peak));
   const baselineEv = Math.log2(scale);
 
-  const makeStr = `${(meta.make || 'DJI').trim()}\0`;
-  const modelStr = `${(meta.model || 'Mini 3 Pro').trim()}\0`;
-  const uniqueModelStr = `${(meta.make || 'DJI').trim()} ${(meta.model || 'Mini 3 Pro').trim()} HDR\0`;
+  const rawMake = (lensTags?.make || meta.make || 'DJI').trim();
+  const rawModel = (lensTags?.model || meta.model || 'Mini 3 Pro').trim();
+  const rawUnique = (lensTags?.uniqueCameraModel || `${rawMake} ${rawModel}`).trim();
+
+  const makeStr = `${rawMake}\0`;
+  const modelStr = `${rawModel}\0`;
+  const uniqueModelStr = `${rawUnique}\0`;
   const softwareStr = 'Drone HDR Merge\0';
 
   const pixelByteCount = numSamples * 2;
 
   // 2. Build IFD entries (MUST stay in strictly ascending tag ID order)
   const tags = [
-    { id: 254, type: TYPE_LONG, count: 1, val: [0] },                             // NewSubfileType (Full-res)
-    { id: 256, type: TYPE_LONG, count: 1, val: [width] },                         // ImageWidth
-    { id: 257, type: TYPE_LONG, count: 1, val: [height] },                        // ImageLength
-    { id: 258, type: TYPE_SHORT, count: 3, val: [16, 16, 16] },                   // BitsPerSample
-    { id: 259, type: TYPE_SHORT, count: 1, val: [1] },                            // Compression (None)
-    { id: 262, type: TYPE_SHORT, count: 1, val: [34892] },                        // Photometric (LinearRaw)
-    { id: 271, type: TYPE_ASCII, count: makeStr.length, val: makeStr },           // Make
-    { id: 272, type: TYPE_ASCII, count: modelStr.length, val: modelStr },         // Model
-    { id: 273, type: TYPE_LONG, count: 1, val: [0], isStripOffset: true },        // StripOffsets (patched below)
-    { id: 274, type: TYPE_SHORT, count: 1, val: [1] },                            // Orientation (TopLeft)
-    { id: 277, type: TYPE_SHORT, count: 1, val: [3] },                            // SamplesPerPixel
-    { id: 278, type: TYPE_LONG, count: 1, val: [height] },                        // RowsPerStrip
-    { id: 279, type: TYPE_LONG, count: 1, val: [pixelByteCount] },                // StripByteCounts
-    { id: 284, type: TYPE_SHORT, count: 1, val: [1] },                            // PlanarConfiguration (Chunky)
-    { id: 305, type: TYPE_ASCII, count: softwareStr.length, val: softwareStr },   // Software
-    { id: 339, type: TYPE_SHORT, count: 3, val: [1, 1, 1] },                      // SampleFormat (Unsigned Int)
-    { id: 50706, type: TYPE_BYTE, count: 4, val: [1, 4, 0, 0] },                  // DNGVersion (1.4.0.0)
-    { id: 50707, type: TYPE_BYTE, count: 4, val: [1, 4, 0, 0] },                  // DNGBackwardVersion
+    { id: 254, type: TYPE_LONG, count: 1, val: [0] },                                   // NewSubfileType (Full-res)
+    { id: 256, type: TYPE_LONG, count: 1, val: [width] },                               // ImageWidth
+    { id: 257, type: TYPE_LONG, count: 1, val: [height] },                              // ImageLength
+    { id: 258, type: TYPE_SHORT, count: 3, val: [16, 16, 16] },                         // BitsPerSample
+    { id: 259, type: TYPE_SHORT, count: 1, val: [1] },                                  // Compression (None)
+    { id: 262, type: TYPE_SHORT, count: 1, val: [34892] },                              // Photometric (LinearRaw)
+    { id: 271, type: TYPE_ASCII, count: makeStr.length, val: makeStr },                 // Make
+    { id: 272, type: TYPE_ASCII, count: modelStr.length, val: modelStr },               // Model
+    { id: 273, type: TYPE_LONG, count: 1, val: [0], isStripOffset: true },              // StripOffsets (patched below)
+    { id: 274, type: TYPE_SHORT, count: 1, val: [1] },                                  // Orientation (TopLeft)
+    { id: 277, type: TYPE_SHORT, count: 1, val: [3] },                                  // SamplesPerPixel
+    { id: 278, type: TYPE_LONG, count: 1, val: [height] },                              // RowsPerStrip
+    { id: 279, type: TYPE_LONG, count: 1, val: [pixelByteCount] },                      // StripByteCounts
+    { id: 284, type: TYPE_SHORT, count: 1, val: [1] },                                  // PlanarConfiguration (Chunky)
+    { id: 305, type: TYPE_ASCII, count: softwareStr.length, val: softwareStr },         // Software
+    { id: 339, type: TYPE_SHORT, count: 3, val: [1, 1, 1] },                            // SampleFormat (Unsigned Int)
+    { id: 50706, type: TYPE_BYTE, count: 4, val: [1, 4, 0, 0] },                        // DNGVersion (1.4.0.0)
+    { id: 50707, type: TYPE_BYTE, count: 4, val: [1, 4, 0, 0] },                        // DNGBackwardVersion
     { id: 50708, type: TYPE_ASCII, count: uniqueModelStr.length, val: uniqueModelStr }, // UniqueCameraModel
-    { id: 50714, type: TYPE_SHORT, count: 3, val: [0, 0, 0] },                    // BlackLevel
-    { id: 50717, type: TYPE_LONG, count: 3, val: [65535, 65535, 65535] },         // WhiteLevel
-    { id: 50720, type: TYPE_LONG, count: 2, val: [width, height] },               // DefaultCropSize
-    { id: 50721, type: TYPE_SRATIONAL, count: 9, val: XYZ_D65_TO_SRGB },          // ColorMatrix1 (XYZ D65 -> sRGB)
-    { id: 50728, type: TYPE_RATIONAL, count: 3, val: [1, 1, 1] },                 // AsShotNeutral
-    { id: 50730, type: TYPE_SRATIONAL, count: 1, val: [baselineEv] },             // BaselineExposure
-    { id: 50778, type: TYPE_SHORT, count: 1, val: [21] }                          // CalibrationIlluminant1 (D65)
+    { id: 50714, type: TYPE_SHORT, count: 3, val: [0, 0, 0] },                          // BlackLevel
+    { id: 50717, type: TYPE_LONG, count: 3, val: [65535, 65535, 65535] },               // WhiteLevel
+    { id: 50720, type: TYPE_LONG, count: 2, val: [width, height] },                     // DefaultCropSize
+    { id: 50721, type: TYPE_SRATIONAL, count: 9, val: XYZ_D65_TO_SRGB },                // ColorMatrix1 (XYZ D65 -> sRGB)
+    { id: 50728, type: TYPE_RATIONAL, count: 3, val: [1, 1, 1] },                       // AsShotNeutral
+    { id: 50730, type: TYPE_SRATIONAL, count: 1, val: [baselineEv] },                   // BaselineExposure
+    { id: 50778, type: TYPE_SHORT, count: 1, val: [21] }                                // CalibrationIlluminant1 (D65)
   ];
+
+  // Append DJI OpcodeList3 (vignette GainMap + distortion correction) if extracted
+  const hasOpcode3 = Boolean(lensTags?.opcodeList3 && lensTags.opcodeList3.byteLength > 0);
+  if (hasOpcode3) {
+    tags.push({
+      id: 51022,
+      type: TYPE_UNDEFINED,
+      count: lensTags.opcodeList3.byteLength,
+      val: lensTags.opcodeList3
+    });
+  }
 
   // 3. Calculate layout offsets
   const ifdOffset = 8;
@@ -89,7 +197,6 @@ export function encodeLinearDng(hdrRgb, width, height, meta = {}) {
   const pixelDataOffset = align4(dataCursor);
   const totalBytes = pixelDataOffset + pixelByteCount;
 
-  // Patch StripOffsets tag with final pixelDataOffset
   for (const tag of tags) {
     if (tag.isStripOffset) {
       tag.val = [pixelDataOffset];
@@ -102,13 +209,11 @@ export function encodeLinearDng(hdrRgb, width, height, meta = {}) {
   const view = new DataView(buffer);
   const u8 = new Uint8Array(buffer);
 
-  // Little-endian TIFF header ("II", 42, IFD0 offset)
   u8[0] = 0x49;
   u8[1] = 0x49;
   view.setUint16(2, 42, true);
   view.setUint32(4, ifdOffset, true);
 
-  // Write IFD0 entry count
   view.setUint16(ifdOffset, tags.length, true);
 
   let entryPos = ifdOffset + 2;
@@ -126,15 +231,13 @@ export function encodeLinearDng(hdrRgb, width, height, meta = {}) {
     entryPos += 12;
   }
 
-  // Next IFD offset = 0 (single IFD)
   view.setUint32(entryPos, 0, true);
 
-  // Write out-of-line tag data blocks
   for (const tag of extraBlocks) {
     writeTagValues(view, u8, tag.offset, tag.type, tag.val);
   }
 
-  // 5. Pack 16-bit linear RGB pixels (fast path on little-endian CPUs like iPhone ARM64)
+  // 5. Pack 16-bit linear RGB pixels
   const invScale = 65535 / scale;
   const isLE = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
@@ -154,7 +257,7 @@ export function encodeLinearDng(hdrRgb, width, height, meta = {}) {
     }
   }
 
-  return { buffer, scale, baselineEv };
+  return { buffer, scale, baselineEv, hasOpcode3 };
 }
 
 function align4(n) {
@@ -165,10 +268,12 @@ function getTagByteSize(type, count) {
   switch (type) {
     case TYPE_BYTE:
     case TYPE_ASCII:
+    case TYPE_UNDEFINED:
       return count;
     case TYPE_SHORT:
       return count * 2;
     case TYPE_LONG:
+    case 13: // IFD pointer type
       return count * 4;
     case TYPE_RATIONAL:
     case TYPE_SRATIONAL:
@@ -183,6 +288,11 @@ function writeTagValues(view, u8, offset, type, val) {
     for (let i = 0; i < val.length; i++) {
       u8[offset + i] = val.charCodeAt(i) & 0x7f;
     }
+    return;
+  }
+
+  if (type === TYPE_UNDEFINED) {
+    u8.set(val, offset);
     return;
   }
 
