@@ -1,3 +1,4 @@
+import { encodeLinearDng } from './dng-writer.js';
 import { initWLibraw } from 'https://cdn.jsdelivr.net/npm/@wasmedia/wlibraw@0.2.0/dist/index.js';
 import { buildGrayProxy, alignToReference, computeOverlapCrop } from './align.js';
 import { buildPreviewHdr, toneMapBuffer } from './tonemap.js';
