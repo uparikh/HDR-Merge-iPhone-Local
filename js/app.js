@@ -7,6 +7,7 @@ const previewCanvas = document.getElementById('previewCanvas');
 const resolutionBadge = document.getElementById('resolutionBadge');
 const bracketList = document.getElementById('bracketList');
 const exportJpgBtn = document.getElementById('exportJpgBtn');
+const exportDngBtn = document.getElementById('exportDngBtn');
 const resetSlidersBtn = document.getElementById('resetSlidersBtn');
 const logOutput = document.getElementById('logOutput');
 const clearLogBtn = document.getElementById('clearLogBtn');
@@ -32,7 +33,7 @@ const params = {
   exposure: 0,
   highlights: 0,
   shadows: 0,
-  contrast: 10,
+  contrast: 15,
   vibrance: 15
 };
 
@@ -54,6 +55,11 @@ function setStatus(msg, isError = false) {
 function setProgress(pct, visible = true) {
   progressWrap.classList.toggle('hidden', !visible);
   progressBar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+}
+
+function setExportButtonsDisabled(disabled) {
+  exportJpgBtn.disabled = disabled;
+  exportDngBtn.disabled = disabled;
 }
 
 function syncSliderUI() {
@@ -104,7 +110,7 @@ worker.onmessage = async (event) => {
 
   if (msg.type === 'error') {
     isBusy = false;
-    exportJpgBtn.disabled = !isMerged;
+    setExportButtonsDisabled(!isMerged);
     setProgress(0, false);
     log(`ERROR: ${msg.message}`);
     setStatus(`Error: ${msg.message}`, true);
@@ -119,7 +125,7 @@ worker.onmessage = async (event) => {
     resolutionBadge.textContent = `${msg.fullWidth} × ${msg.fullHeight}`;
     renderBracketSummary(msg.summary);
     editorSection.classList.remove('hidden');
-    exportJpgBtn.disabled = false;
+    setExportButtonsDisabled(false);
     setStatus(`Merged ${msg.summary.length} brackets (${msg.fullWidth}×${msg.fullHeight}) in ${msg.totalSec}s.`);
     return;
   }
@@ -133,24 +139,49 @@ worker.onmessage = async (event) => {
     try {
       setStatus('Encoding JPEG...');
       const blob = await encodeJpegBlob(msg.rgba, msg.width, msg.height, 0.94);
-      const fileName = `DJI_HDR_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.jpg`;
-      await shareOrDownload(blob, fileName);
+      const fileName = `DJI_HDR_${timestamp()}.jpg`;
+      await shareOrDownload(blob, fileName, 'image/jpeg');
       setStatus(`Saved ${fileName} (${(blob.size / 1048576).toFixed(2)} MB).`);
       log(`Exported ${fileName} (${(blob.size / 1048576).toFixed(2)} MB).`);
     } catch (err) {
-      if (err.name !== 'AbortError') {
-        log(`SAVE ERROR: ${err.message}`);
-        setStatus(`Save failed: ${err.message}`, true);
-      } else {
-        setStatus('Save cancelled.');
-      }
+      handleSaveError(err);
     } finally {
       isBusy = false;
-      exportJpgBtn.disabled = false;
+      setExportButtonsDisabled(false);
+      setProgress(0, false);
+    }
+    return;
+  }
+
+  if (msg.type === 'dngReady') {
+    try {
+      const blob = new Blob([msg.buffer], { type: 'image/x-adobe-dng' });
+      const fileName = `DJI_HDR_${timestamp()}.dng`;
+      await shareOrDownload(blob, fileName, 'image/x-adobe-dng');
+      setStatus(`Saved ${fileName} (${(blob.size / 1048576).toFixed(1)} MB).`);
+      log(`Exported ${fileName} (${(blob.size / 1048576).toFixed(1)} MB).`);
+    } catch (err) {
+      handleSaveError(err);
+    } finally {
+      isBusy = false;
+      setExportButtonsDisabled(false);
       setProgress(0, false);
     }
   }
 };
+
+function timestamp() {
+  return new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+}
+
+function handleSaveError(err) {
+  if (err.name !== 'AbortError') {
+    log(`SAVE ERROR: ${err.message}`);
+    setStatus(`Save failed: ${err.message}`, true);
+  } else {
+    setStatus('Save cancelled.');
+  }
+}
 
 function drawPreview(rgba, width, height) {
   previewCanvas.width = width;
@@ -174,8 +205,8 @@ function encodeJpegBlob(rgba, width, height, quality = 0.94) {
   });
 }
 
-async function shareOrDownload(blob, fileName) {
-  const file = new File([blob], fileName, { type: 'image/jpeg' });
+async function shareOrDownload(blob, fileName, mimeType) {
+  const file = new File([blob], fileName, { type: mimeType });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     await navigator.share({
       files: [file],
@@ -184,7 +215,6 @@ async function shareOrDownload(blob, fileName) {
     return;
   }
 
-  // Fallback for browsers without Web Share file support
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -219,14 +249,11 @@ function renderBracketSummary(summary) {
 function schedulePreviewRender() {
   if (!isMerged || isBusy) return;
   clearTimeout(renderTimer);
-  // Slightly longer debounce for Mertens pyramid so dragging stays responsive
-  const delay = params.mode === 'mertens' ? 140 : 40;
   renderTimer = setTimeout(() => {
     worker.postMessage({ type: 'renderPreview', params: { ...params } });
-  }, delay);
+  }, 60);
 }
 
-// Slider bindings
 Object.entries(sliders).forEach(([key, el]) => {
   el.addEventListener('input', () => {
     params[key] = parseFloat(el.value);
@@ -235,7 +262,6 @@ Object.entries(sliders).forEach(([key, el]) => {
   });
 });
 
-// Mode toggle bindings
 modeButtons.forEach((btn) => {
   btn.addEventListener('click', () => {
     params.mode = btn.dataset.mode;
@@ -248,7 +274,7 @@ resetSlidersBtn.addEventListener('click', () => {
   params.exposure = 0;
   params.highlights = 0;
   params.shadows = 0;
-  params.contrast = 10;
+  params.contrast = 15;
   params.vibrance = 15;
   syncSliderUI();
   schedulePreviewRender();
@@ -257,8 +283,15 @@ resetSlidersBtn.addEventListener('click', () => {
 exportJpgBtn.addEventListener('click', () => {
   if (!isMerged || isBusy) return;
   isBusy = true;
-  exportJpgBtn.disabled = true;
+  setExportButtonsDisabled(true);
   worker.postMessage({ type: 'exportJpg', params: { ...params } });
+});
+
+exportDngBtn.addEventListener('click', () => {
+  if (!isMerged || isBusy) return;
+  isBusy = true;
+  setExportButtonsDisabled(true);
+  worker.postMessage({ type: 'exportDng' });
 });
 
 dngInput.addEventListener('change', async (e) => {
@@ -280,7 +313,7 @@ dngInput.addEventListener('change', async (e) => {
   try {
     isBusy = true;
     isMerged = false;
-    exportJpgBtn.disabled = true;
+    setExportButtonsDisabled(true);
     setProgress(5, true);
     setStatus(`Loading ${fileList.length} DNG files...`);
     log(`Selected ${fileList.length} files: ${fileList.map((f) => f.name).join(', ')}`);
@@ -305,12 +338,4 @@ dngInput.addEventListener('change', async (e) => {
 });
 
 syncSliderUI();
-log('App initialized (Milestone 2).');
-
-// Temporary diagnostic: prints exact import/syntax error
-Promise.all([
-  import('./align.js').then(() => log('OK: align.js')).catch((e) => log(`FAIL align.js: ${e.message}`)),
-  import('./tonemap.js').then(() => log('OK: tonemap.js')).catch((e) => log(`FAIL tonemap.js: ${e.message}`)),
-  fetch('./js/worker.js').then((r) => log(`worker.js HTTP ${r.status}`))
-]);
-
+log('App initialized (Milestone 3).');
