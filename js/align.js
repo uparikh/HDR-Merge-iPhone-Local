@@ -250,4 +250,263 @@ function runPyramidMTB(refImg, movImg, levels = 4) {
         if (normErr < bestErr) {
           bestErr = normErr;
           bestDx = curTx;
-          bestDy
+          bestDy = curTy;
+        }
+      }
+    }
+
+    tx = bestDx;
+    ty = bestDy;
+  }
+
+  return { tx, ty };
+}
+
+/* =========================================================================
+ * Stage B: Sub-Pixel Euclidean ECC (Shift + Rotation)
+ * ========================================================================= */
+
+function computeGradients(img) {
+  const { data, width: w, height: h } = img;
+  const gx = new Float32Array(w * h);
+  const gy = new Float32Array(w * h);
+
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const i = row + x;
+      gx[i] = 0.5 * (data[i + 1] - data[i - 1]);
+      gy[i] = 0.5 * (data[i + w] - data[i - w]);
+    }
+  }
+  return { gx, gy };
+}
+
+function sampleBilinear(arr, w, h, x, y) {
+  const x0 = Math.floor(x);
+  const y0 = Math.floor(y);
+  if (x0 < 0 || y0 < 0 || x0 >= w - 1 || y0 >= h - 1) return NaN;
+
+  const fx = x - x0;
+  const fy = y - y0;
+  const i00 = y0 * w + x0;
+  const i10 = i00 + 1;
+  const i01 = i00 + w;
+  const i11 = i01 + 1;
+
+  const top = arr[i00] + fx * (arr[i10] - arr[i00]);
+  const bot = arr[i01] + fx * (arr[i11] - arr[i01]);
+  return top + fy * (bot - top);
+}
+
+function solve3x3(H, b) {
+  // Gaussian elimination with partial pivoting for 3x3 system
+  const A = [
+    [H[0], H[1], H[2], b[0]],
+    [H[3], H[4], H[5], b[1]],
+    [H[6], H[7], H[8], b[2]]
+  ];
+
+  for (let col = 0; col < 3; col++) {
+    let pivot = col;
+    for (let row = col + 1; row < 3; row++) {
+      if (Math.abs(A[row][col]) > Math.abs(A[pivot][col])) pivot = row;
+    }
+    if (Math.abs(A[pivot][col]) < 1e-12) return null;
+    if (pivot !== col) {
+      const tmp = A[col];
+      A[col] = A[pivot];
+      A[pivot] = tmp;
+    }
+
+    const div = A[col][col];
+    for (let j = col; j < 4; j++) A[col][j] /= div;
+
+    for (let row = 0; row < 3; row++) {
+      if (row === col) continue;
+      const factor = A[row][col];
+      for (let j = col; j < 4; j++) A[row][j] -= factor * A[col][j];
+    }
+  }
+
+  return [A[0][3], A[1][3], A[2][3]];
+}
+
+function runPyramidECC(refImg, movImg, initTx, initTy) {
+  // 2-level coarse-to-fine ECC: half-proxy first, then full-proxy
+  const refHalf = downsample2x(refImg);
+  const movHalf = downsample2x(movImg);
+
+  const coarseRes = refineECCLevel(refHalf, movHalf, initTx * 0.5, initTy * 0.5, 0, 15, 1);
+  const fineRes = refineECCLevel(
+    refImg,
+    movImg,
+    coarseRes.tx * 2,
+    coarseRes.ty * 2,
+    coarseRes.theta,
+    12,
+    2 // stride 2 on 640px proxy = fast + accurate
+  );
+
+  // Safety guard: if ECC somehow degraded or diverged wildly, fall back to MTB shift
+  if (!Number.isFinite(fineRes.correlation) || Math.abs(fineRes.theta) > 0.14) {
+    return { tx: initTx, ty: initTy, theta: 0, correlation: 0 };
+  }
+
+  return fineRes;
+}
+
+function refineECCLevel(refImg, movImg, initTx, initTy, initTheta, maxIter = 12, stride = 1) {
+  const w = refImg.width;
+  const h = refImg.height;
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+  const { gx, gy } = computeGradients(movImg);
+
+  let tx = initTx;
+  let ty = initTy;
+  let theta = initTheta;
+  let damping = 1e-3;
+  let bestRho = -1;
+
+  const marginX = Math.max(4, Math.floor(w * 0.05));
+  const marginY = Math.max(4, Math.floor(h * 0.05));
+  const maxSamples = Math.ceil((w - 2 * marginX) / stride) * Math.ceil((h - 2 * marginY) / stride);
+
+  // Reusable scratch buffers (zero GC pressure inside loop)
+  const bufT = new Float32Array(maxSamples);
+  const bufW = new Float32Array(maxSamples);
+  const bufG0 = new Float32Array(maxSamples);
+  const bufG1 = new Float32Array(maxSamples);
+  const bufG2 = new Float32Array(maxSamples);
+
+  for (let iter = 0; iter < maxIter; iter++) {
+    const cos = Math.cos(theta);
+    const sin = Math.sin(theta);
+
+    let count = 0;
+    let sumT = 0;
+    let sumW = 0;
+    let sumG0 = 0;
+    let sumG1 = 0;
+    let sumG2 = 0;
+
+    for (let y = marginY; y < h - marginY; y += stride) {
+      const v = y - cy;
+      const rowOffset = y * w;
+
+      for (let x = marginX; x < w - marginX; x += stride) {
+        const tVal = refImg.data[rowOffset + x];
+        // Ignore crushed shadows and blown highlights in reference
+        if (tVal < 0.03 || tVal > 0.95) continue;
+
+        const u = x - cx;
+        const xp = cos * u - sin * v + cx + tx;
+        const yp = sin * u + cos * v + cy + ty;
+
+        const wVal = sampleBilinear(movImg.data, w, h, xp, yp);
+        if (Number.isNaN(wVal) || wVal < 0.03 || wVal > 0.95) continue;
+
+        const ix = sampleBilinear(gx, w, h, xp, yp);
+        const iy = sampleBilinear(gy, w, h, xp, yp);
+        if (Number.isNaN(ix) || Number.isNaN(iy)) continue;
+
+        // Steepest descent Jacobian for rigid (tx, ty, theta)
+        const g0 = ix;
+        const g1 = iy;
+        const g2 = ix * (-sin * u - cos * v) + iy * (cos * u - sin * v);
+
+        bufT[count] = tVal;
+        bufW[count] = wVal;
+        bufG0[count] = g0;
+        bufG1[count] = g1;
+        bufG2[count] = g2;
+
+        sumT += tVal;
+        sumW += wVal;
+        sumG0 += g0;
+        sumG1 += g1;
+        sumG2 += g2;
+        count++;
+      }
+    }
+
+    if (count < 200) break;
+
+    const meanT = sumT / count;
+    const meanW = sumW / count;
+    const meanG0 = sumG0 / count;
+    const meanG1 = sumG1 / count;
+    const meanG2 = sumG2 / count;
+
+    // Compute norms & zero-mean correlation
+    let normT2 = 0;
+    let normW2 = 0;
+    let dotTW = 0;
+    for (let i = 0; i < count; i++) {
+      const tz = bufT[i] - meanT;
+      const wz = bufW[i] - meanW;
+      normT2 += tz * tz;
+      normW2 += wz * wz;
+      dotTW += tz * wz;
+    }
+
+    if (normT2 < 1e-8 || normW2 < 1e-8) break;
+    const invNormT = 1 / Math.sqrt(normT2);
+    const invNormW = 1 / Math.sqrt(normW2);
+    const rho = dotTW * invNormT * invNormW;
+    bestRho = Math.max(bestRho, rho);
+
+    // Optimal linear gain between zero-mean reference and moving patch
+    const alpha = dotTW / normT2;
+
+    // Build 3x3 Hessian (H = G^T G) and RHS (b = G^T (alpha*T_zm - W_zm))
+    let h00 = 0, h01 = 0, h02 = 0;
+    let h11 = 0, h12 = 0, h22 = 0;
+    let b0 = 0, b1 = 0, b2 = 0;
+
+    for (let i = 0; i < count; i++) {
+      const g0 = bufG0[i] - meanG0;
+      const g1 = bufG1[i] - meanG1;
+      const g2 = bufG2[i] - meanG2;
+      const err = alpha * (bufT[i] - meanT) - (bufW[i] - meanW);
+
+      h00 += g0 * g0;
+      h01 += g0 * g1;
+      h02 += g0 * g2;
+      h11 += g1 * g1;
+      h12 += g1 * g2;
+      h22 += g2 * g2;
+
+      b0 += g0 * err;
+      b1 += g1 * err;
+      b2 += g2 * err;
+    }
+
+    // Scale-invariant Levenberg-Marquardt damping
+    const H = [
+      h00 * (1 + damping) + 1e-9, h01, h02,
+      h01, h11 * (1 + damping) + 1e-9, h12,
+      h02, h12, h22 * (1 + damping) + 1e-9
+    ];
+
+    const dp = solve3x3(H, [b0, b1, b2]);
+    if (!dp) break;
+
+    // Clamp single-iteration step for stability
+    const dtx = Math.max(-4, Math.min(4, dp[0]));
+    const dty = Math.max(-4, Math.min(4, dp[1]));
+    const dth = Math.max(-0.02, Math.min(0.02, dp[2]));
+
+    tx += dtx;
+    ty += dty;
+    theta += dth;
+
+    // Convergence check (< 0.02 px shift and < 0.003 deg rotation)
+    if (Math.abs(dtx) < 0.02 && Math.abs(dty) < 0.02 && Math.abs(dth) < 5e-5) {
+      break;
+    }
+  }
+
+  return { tx, ty, theta, correlation: bestRho };
+}
