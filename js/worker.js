@@ -157,8 +157,11 @@ self.onmessage = async (event) => {
     handleRenderPreview(msg.params);
   } else if (msg.type === 'exportJpg') {
     handleExportJpg(msg.params);
+  } else if (msg.type === 'exportDng') {
+    handleExportDng();
   }
 };
+
 
 async function handleMerge(files, initialParams) {
   const tStart = performance.now();
@@ -498,3 +501,31 @@ function handleExportJpg(params) {
     self.postMessage({ type: 'error', message: err?.message || String(err) });
   }
 }
+
+function handleExportDng() {
+  if (!state.hdrRgb) return;
+  try {
+    const t0 = performance.now();
+    postProgress(92, `Packing ${state.width}×${state.height} 16-bit Linear DNG...`);
+    const { buffer, scale, baselineEv } = encodeLinearDng(
+      state.hdrRgb,
+      state.width,
+      state.height,
+      state.refMeta || {}
+    );
+    const sec = ((performance.now() - t0) / 1000).toFixed(2);
+    postLog(
+      `Packed 16-bit Linear DNG in ${sec}s (peak ${scale.toFixed(2)}x, BaselineExposure +${baselineEv.toFixed(2)} EV).`
+    );
+    self.postMessage(
+      {
+        type: 'dngReady',
+        buffer
+      },
+      [buffer]
+    );
+  } catch (err) {
+    self.postMessage({ type: 'error', message: err?.message || String(err) });
+  }
+}
+
