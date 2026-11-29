@@ -37,6 +37,7 @@ h1 { margin: 0; font-size: 1.25rem; }
   border: 1px solid var(--border);
   padding: 4px 8px;
   border-radius: 999px;
+  white-space: nowrap;
 }
 
 main {
@@ -54,7 +55,7 @@ main {
   padding: 14px;
 }
 
-.hidden { display: none; }
+.hidden { display: none !important; }
 
 .file-btn {
   display: block;
@@ -95,8 +96,41 @@ main {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   margin-bottom: 10px;
   font-size: 0.9rem;
+}
+
+.hint-text {
+  display: block;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.preview-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chip-btn {
+  background: var(--bg);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.chip-btn.active {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
+.preview-stage {
+  position: relative;
 }
 
 canvas {
@@ -105,6 +139,24 @@ canvas {
   display: block;
   border-radius: 8px;
   background: #000;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+}
+
+.compare-pill {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  background: rgba(13, 15, 18, 0.82);
+  color: #fff;
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  pointer-events: none;
 }
 
 .mode-row {
@@ -120,7 +172,7 @@ canvas {
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 10px;
-  font-size: 0.88rem;
+  font-size: 0.86rem;
   font-weight: 600;
 }
 
@@ -131,37 +183,43 @@ canvas {
 }
 
 .sliders {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px 14px;
   margin-top: 14px;
 }
 
 .slider-head {
   display: flex;
   justify-content: space-between;
-  font-size: 0.84rem;
+  font-size: 0.78rem;
   color: var(--muted);
-  margin-bottom: 4px;
+  margin-bottom: 3px;
 }
 
 input[type="range"] {
   width: 100%;
   accent-color: var(--accent);
+  margin: 0;
 }
 
 .action-row {
   display: grid;
-  grid-template-columns: 1fr 2fr;
+  grid-template-columns: 1fr 1fr;
   gap: 10px;
   margin-top: 16px;
 }
 
+.reset-row {
+  margin-top: 8px;
+}
+
 .primary-btn,
 .secondary-btn {
+  width: 100%;
   padding: 13px;
   border-radius: 10px;
-  font-size: 0.92rem;
+  font-size: 0.9rem;
   font-weight: 600;
   border: none;
 }
