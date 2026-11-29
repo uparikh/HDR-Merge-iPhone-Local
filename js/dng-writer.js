@@ -129,7 +129,7 @@ export function encodeLinearDng(hdrRgb, width, height, meta = {}, lensTags = nul
 
   const rawMake = (lensTags?.make || meta.make || 'DJI').trim();
   const rawModel = (lensTags?.model || meta.model || 'Mini 3 Pro').trim();
-  const rawUnique = (lensTags?.uniqueCameraModel || `${rawMake} ${rawModel}`).trim();
+  const rawUnique = `${(lensTags?.uniqueCameraModel || `${rawMake} ${rawModel}`).trim()} Linear HDR`;
 
   const makeStr = `${rawMake}\0`;
   const modelStr = `${rawModel}\0`;
