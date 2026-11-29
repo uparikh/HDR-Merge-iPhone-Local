@@ -1,7 +1,7 @@
-import { encodeLinearDng } from './dng-writer.js';
 import { initWLibraw } from 'https://cdn.jsdelivr.net/npm/@wasmedia/wlibraw@0.2.0/dist/index.js';
 import { buildGrayProxy, alignToReference, computeOverlapCrop } from './align.js';
 import { buildPreviewHdr, toneMapBuffer } from './tonemap.js';
+import { encodeLinearDng, extractDngLensTags } from './dng-writer.js';
 
 let wlibrawPromise = null;
 
@@ -12,7 +12,8 @@ let state = {
   previewHdr: null,
   previewW: 0,
   previewH: 0,
-  refMeta: null
+  refMeta: null,
+  refLensTags: null
 };
 
 // Lossless 16-bit BT.709 (LibRaw default gamma [2.222, 4.5]) -> Linear LUT (256 KB)
@@ -48,10 +49,6 @@ function postProgress(percent, label) {
   self.postMessage({ type: 'progress', percent, label });
 }
 
-/**
- * Extracts true linear RGB Float32Array from a wlibraw image handle.
- * Inverts LibRaw's default 16-bit BT.709 gamma losslessly via 65536-entry LUT.
- */
 function extractLinearRgb(imageHandle) {
   const width = imageHandle.width;
   const height = imageHandle.height;
@@ -162,13 +159,13 @@ self.onmessage = async (event) => {
   }
 };
 
-
 async function handleMerge(files, initialParams) {
   const tStart = performance.now();
 
   try {
     state.hdrRgb = null;
     state.previewHdr = null;
+    state.refLensTags = null;
 
     const wlibraw = await getWLibraw();
     const count = files.length;
@@ -217,6 +214,12 @@ async function handleMerge(files, initialParams) {
 
     postLog(
       `Sorted ${count} brackets. Reference: ${refItem.name} (1/${Math.round(1 / refItem.shutter)}s, ISO ${Math.round(refItem.iso)}).`
+    );
+
+    // Extract DJI OpcodeList3 & camera tags from reference DNG before freeing its raw buffer
+    const refLensTags = extractDngLensTags(refItem.buffer);
+    postLog(
+      `Reference DNG lens tags: OpcodeList3=${refLensTags.opcodeList3 ? refLensTags.opcodeList3.byteLength + 'B' : 'none'}, OpcodeList2=${refLensTags.opcodeList2Bytes}B, Model="${refLensTags.uniqueCameraModel || refLensTags.model || 'n/a'}"`
     );
 
     // PASS 2: Align proxies to reference
@@ -384,6 +387,7 @@ async function handleMerge(files, initialParams) {
     state.width = cw;
     state.height = ch;
     state.refMeta = refItem.meta;
+    state.refLensTags = refLensTags;
 
     const preview = buildPreviewHdr(finalHdr, cw, ch, 1000);
     state.previewHdr = preview.data;
@@ -429,7 +433,6 @@ function decodeFullLinear(wlibraw, item, logStats = false) {
   try {
     const bytes = new Uint8Array(item.buffer);
     fh = wlibraw.open(bytes);
-    // Request 16-bit output; LibRaw applies default BT.709 gamma which we invert via 16-bit LUT
     ih = fh.decode({
       halfSize: false,
       useCameraWb: true,
@@ -507,15 +510,16 @@ function handleExportDng() {
   try {
     const t0 = performance.now();
     postProgress(92, `Packing ${state.width}×${state.height} 16-bit Linear DNG...`);
-    const { buffer, scale, baselineEv } = encodeLinearDng(
+    const { buffer, scale, baselineEv, hasOpcode3 } = encodeLinearDng(
       state.hdrRgb,
       state.width,
       state.height,
-      state.refMeta || {}
+      state.refMeta || {},
+      state.refLensTags
     );
     const sec = ((performance.now() - t0) / 1000).toFixed(2);
     postLog(
-      `Packed 16-bit Linear DNG in ${sec}s (peak ${scale.toFixed(2)}x, BaselineExposure +${baselineEv.toFixed(2)} EV).`
+      `Packed 16-bit Linear DNG in ${sec}s (peak ${scale.toFixed(2)}x, BaselineExposure +${baselineEv.toFixed(2)} EV, OpcodeList3=${hasOpcode3 ? 'copied' : 'none'}).`
     );
     self.postMessage(
       {
@@ -528,4 +532,3 @@ function handleExportDng() {
     self.postMessage({ type: 'error', message: err?.message || String(err) });
   }
 }
-
