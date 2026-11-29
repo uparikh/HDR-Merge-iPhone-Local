@@ -1,7 +1,7 @@
 /**
- * Tone-Mapping Engine for Drone HDR Merge
- * 1. Edge-Aware Fast Guided Filter in Log-Luminance (halo-free local compression + black-point anchor)
- * 2. Global ACES Filmic (fast global curve comparison)
+ * Tone-Mapping Engine for Drone HDR Merge (Fix #3)
+ * 1. Edge-Aware Fast Guided Filter + Concave HDR Curve + Filmic Color Roll-Off
+ * 2. Global ACES Filmic (comparison mode)
  */
 
 export function buildPreviewHdr(hdrRgb, width, height, maxDim = 1000) {
@@ -47,7 +47,7 @@ export function toneMapBuffer(hdrRgb, width, height, params) {
   if (mode === 'aces') {
     return toneMapAcesFilmic(hdrRgb, width, height, params);
   }
-  return toneMapGuidedEdgeAware(hdrRgb, width, height, params);
+  return toneMapGuidedFilmic(hdrRgb, width, height, params);
 }
 
 /* =========================================================================
@@ -70,14 +70,27 @@ function acesCurve(x) {
 }
 
 /**
- * C1-continuous highlight roll-off: leaves blacks & midtones [0..0.55] untouched,
- * smoothly compresses highlights [0.55..inf) into [0.55..1.0).
+ * Smooth highlight compression above knee = 0.65:
+ * Keeps blacks and midtones completely linear, rolls bright sky/sun smoothly toward 1.0.
  */
-function softShoulder(x) {
+function rollOffLuminance(x) {
   if (x <= 0) return 0;
-  if (x <= 0.55) return x;
-  const t = (x - 0.55) / 0.45;
-  return 0.55 + 0.45 * (t / (1 + t));
+  const knee = 0.65;
+  if (x <= knee) return x;
+  const t = (x - knee) / (1 - knee);
+  return knee + (1 - knee) * (t / (1 + t));
+}
+
+/**
+ * Smooth filmic S-curve in sRGB [0..1] space: adds crisp black anchor & midtone pop
+ * without hard clipping highlights or shadows.
+ */
+function filmicSCurve(x, strength) {
+  const c = x < 0 ? 0 : x > 1 ? 1 : x;
+  if (strength === 0) return c;
+  // Smoothstep blend: 3c^2 - 2c^3 has zero slope at 0 and 1, steeper midtones
+  const s = c * c * (3 - 2 * c);
+  return c + (s - c) * strength;
 }
 
 function computePercentiles(arr, lowFrac, highFrac) {
@@ -123,24 +136,28 @@ function computePercentiles(arr, lowFrac, highFrac) {
   return { low, high };
 }
 
-function applyContrastAndVibrance(r, g, b, contrast, vibrance) {
-  if (contrast !== 0) {
-    // Smooth S-curve contrast around 0.5 in sRGB space
-    const k = 1 + contrast / 70;
-    r = (r - 0.5) * k + 0.5;
-    g = (g - 0.5) * k + 0.5;
-    b = (b - 0.5) * k + 0.5;
-  }
+/**
+ * Applies filmic contrast S-curve + perceptual vibrance (protects already-vivid colors
+ * while lifting muted foliage greens and sky blues).
+ */
+function finishColor(r, g, b, contrast, vibrance) {
+  // Subtle baseline filmic S-curve (0.22) + user contrast slider
+  const sStrength = Math.max(-0.4, Math.min(0.85, 0.22 + (contrast / 100) * 0.85));
+  r = filmicSCurve(r, sStrength);
+  g = filmicSCurve(g, sStrength);
+  b = filmicSCurve(b, sStrength);
 
-  if (vibrance !== 0) {
+  // Baseline vibrance boost (+18%) to compensate for raw camera matrix neutrality + user slider
+  const vibTotal = 0.18 + (vibrance / 100) * 0.9;
+  if (Math.abs(vibTotal) > 1e-4) {
     const maxC = Math.max(r, g, b);
     const minC = Math.min(r, g, b);
     const sat = maxC > 1e-5 ? (maxC - minC) / maxC : 0;
-    const avg = (r + g + b) / 3;
-    const amt = (vibrance / 100) * (1 - sat * 0.7);
-    r += (r - avg) * amt;
-    g += (g - avg) * amt;
-    b += (b - avg) * amt;
+    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    const amt = vibTotal * (1 - sat * 0.65);
+    r = lum + (r - lum) * (1 + amt);
+    g = lum + (g - lum) * (1 + amt);
+    b = lum + (b - lum) * (1 + amt);
   }
 
   return [
@@ -151,10 +168,10 @@ function applyContrastAndVibrance(r, g, b, contrast, vibrance) {
 }
 
 /* =========================================================================
- * Mode 1 (Default): Edge-Aware Fast Guided Filter in Log-Luminance
+ * Mode 1 (Default): Edge-Aware Fast Guided Filter + Filmic HDR Curve
  * ========================================================================= */
 
-function toneMapGuidedEdgeAware(hdrRgb, width, height, params) {
+function toneMapGuidedFilmic(hdrRgb, width, height, params) {
   const n = width * height;
   const expEv = params.exposure || 0;
   const shAmt = (params.shadows || 0) / 100;     // -1..1
@@ -162,7 +179,7 @@ function toneMapGuidedEdgeAware(hdrRgb, width, height, params) {
   const contrast = params.contrast || 0;
   const vibrance = params.vibrance || 0;
 
-  // 1. Compute linear luminance and log10(luminance)
+  // 1. Compute linear luminance & log10(luminance)
   const baseLum = new Float32Array(n);
   const logLum = new Float32Array(n);
   const LOG10_E = Math.LOG10E;
@@ -177,19 +194,15 @@ function toneMapGuidedEdgeAware(hdrRgb, width, height, params) {
     logLum[i] = Math.log(lum) * LOG10_E;
   }
 
-  // 2. Fast Guided Filter: extract edge-preserving Base Layer B
-  //    Subsample factor keeps runtime fast (~8ms preview, ~30ms full 12MP)
-  //    while upsampled linear coefficients preserve pixel-sharp ridge boundaries.
+  // 2. Fast Guided Filter for halo-free Base/Detail split
   const subFactor = Math.max(1, Math.min(4, Math.round(Math.max(width, height) / 500)));
   const fullRadius = Math.max(16, Math.round(Math.min(width, height) * 0.045));
   const subRadius = Math.max(4, Math.round(fullRadius / subFactor));
-  // Edge-stopping epsilon in log10^2 space: stops bright sky bleeding over dark ridges
-  const eps = 0.015;
+  const eps = 0.014;
 
   const { meanA, meanB, sw, sh } = computeFastGuidedCoeffs(logLum, width, height, subFactor, subRadius, eps);
 
-  // 3. Measure robust base-layer dynamic range on subsampled guide for black-point anchoring
-  //    (Sample reconstructed base on a sparse grid to anchor 1% blacks and 99.5% whites)
+  // 3. Robust 1%..99.5% base-layer anchoring
   const baseSample = new Float32Array(sw * sh);
   for (let sy = 0; sy < sh; sy++) {
     const fy = Math.min(height - 1, Math.round((sy + 0.5) * (height / sh) - 0.5));
@@ -206,15 +219,14 @@ function toneMapGuidedEdgeAware(hdrRgb, width, height, params) {
   const span = Math.max(0.45, bHigh - bLow);
 
   // Target display log10 range:
-  //   targetLow = -2.25 (~0.0056 linear -> rich deep blacks, never milky)
-  //   targetHigh = +0.08 (~1.20 linear -> rolls smoothly through softShoulder)
-  const targetLow = -2.25;
-  const targetHigh = 0.08;
+  //   -1.95 (~0.011 linear -> rich black floor) to +0.10 (~1.26 linear -> smooth shoulder)
+  const targetLow = -1.95;
+  const targetHigh = 0.10;
   const targetSpan = targetHigh - targetLow;
   const expShiftLog10 = expEv * 0.30103;
-  const detailGain = 1.15; // subtle micro-contrast in rocks, foliage, and clouds
+  const detailGain = 1.25; // Crisp rock, foliage, and cloud micro-contrast
 
-  // 4. Reconstruct compressed HDR luminance & map to sRGB
+  // 4. Reconstruct compressed HDR luminance & preserve full linear RGB chromaticity
   const rgba = new Uint8ClampedArray(n * 4);
   const invScaleX = sw / width;
   const invScaleY = sh / height;
@@ -251,14 +263,16 @@ function toneMapGuidedEdgeAware(hdrRgb, width, height, params) {
       const base = a * L + b;
       const detail = L - base;
 
-      // Normalized position [0..1] across scene's base dynamic range
+      // Normalized position u in [0..1]
       const uRaw = (base - bLow) / span;
       const u = uRaw < 0 ? 0 : uRaw > 1 ? 1 : uRaw;
 
-      // Compress base layer while anchoring black point
-      let baseOut = targetLow + uRaw * targetSpan;
+      // Concave HDR shadow-lift curve (u^0.72) lifts dark cliffs/trees naturally into
+      // midtones while keeping u=0 anchored to deep black and u=1 held in highlights
+      const uShaped = uRaw <= 0 ? uRaw : uRaw >= 1 ? uRaw : Math.pow(u, 0.72);
+      let baseOut = targetLow + uShaped * targetSpan;
 
-      // Intuitive Shadows & Highlights shaping in log10 space
+      // User Shadows & Highlights sliders
       if (shAmt !== 0) {
         const shWeight = (1 - u) * (1 - u);
         baseOut += shAmt * 0.65 * shWeight;
@@ -269,22 +283,31 @@ function toneMapGuidedEdgeAware(hdrRgb, width, height, params) {
       }
 
       const logOut = baseOut + detail * detailGain + expShiftLog10;
-      const lumOut = softShoulder(Math.pow(10, logOut));
+      const lumOut = rollOffLuminance(Math.pow(10, logOut));
 
-      // Reapply original linear RGB ratios with gentle chroma preservation (0.78)
+      // Scale original linear RGB by luminance gain (100% chroma preservation, no 0.78 washout)
       const idx = pIdx * 3;
-      const lumIn = baseLum[pIdx];
-      const invLum = 1 / lumIn;
+      const gain = lumOut / baseLum[pIdx];
+      let sr = hdrRgb[idx] * gain;
+      let sg = hdrRgb[idx + 1] * gain;
+      let sb = hdrRgb[idx + 2] * gain;
 
-      const cr = Math.pow(Math.max(0, hdrRgb[idx] * invLum), 0.78);
-      const cg = Math.pow(Math.max(0, hdrRgb[idx + 1] * invLum), 0.78);
-      const cb = Math.pow(Math.max(0, hdrRgb[idx + 2] * invLum), 0.78);
+      // Highlight-preserving gamut roll-off: only desaturate channels that actually exceed 1.0
+      const maxCh = Math.max(sr, sg, sb);
+      if (maxCh > 1.0) {
+        const excess = maxCh - 1.0;
+        const blend = excess / (excess + 0.6); // gentle path to white only at sun core
+        const invMax = 1 / maxCh;
+        sr = sr * invMax * (1 - blend) + blend;
+        sg = sg * invMax * (1 - blend) + blend;
+        sb = sb * invMax * (1 - blend) + blend;
+      }
 
-      const r = linearToSrgb(softShoulder(cr * lumOut));
-      const g = linearToSrgb(softShoulder(cg * lumOut));
-      const bl = linearToSrgb(softShoulder(cb * lumOut));
+      const r = linearToSrgb(sr);
+      const g = linearToSrgb(sg);
+      const bl = linearToSrgb(sb);
 
-      const [fr, fg, fb] = applyContrastAndVibrance(r, g, bl, contrast, vibrance);
+      const [fr, fg, fb] = finishColor(r, g, b, contrast, vibrance);
       const o = pIdx * 4;
       rgba[o] = (fr * 255 + 0.5) | 0;
       rgba[o + 1] = (fg * 255 + 0.5) | 0;
@@ -305,7 +328,6 @@ function computeFastGuidedCoeffs(logLum, width, height, subFactor, radius, eps) 
   const sh = Math.max(32, Math.round(height / subFactor));
   const sn = sw * sh;
 
-  // Area-average downsample logLum -> I
   const I = new Float32Array(sn);
   const xRatio = width / sw;
   const yRatio = height / sh;
@@ -339,7 +361,6 @@ function computeFastGuidedCoeffs(logLum, width, height, subFactor, radius, eps) 
   boxFilter2D(I, meanI, tmp, sw, sh, radius);
   boxFilter2D(II, meanII, tmp, sw, sh, radius);
 
-  // Self-guided filter: a = varI / (varI + eps), b = meanI * (1 - a)
   const a = new Float32Array(sn);
   const b = new Float32Array(sn);
   for (let i = 0; i < sn; i++) {
@@ -360,7 +381,6 @@ function computeFastGuidedCoeffs(logLum, width, height, subFactor, radius, eps) 
 function boxFilter2D(src, dst, tmp, w, h, r) {
   const inv = 1 / (2 * r + 1);
 
-  // Horizontal pass: src -> tmp
   for (let y = 0; y < h; y++) {
     const row = y * w;
     let sum = 0;
@@ -377,7 +397,6 @@ function boxFilter2D(src, dst, tmp, w, h, r) {
     }
   }
 
-  // Vertical pass: tmp -> dst
   for (let x = 0; x < w; x++) {
     let sum = 0;
     for (let k = -r; k <= r; k++) {
@@ -402,7 +421,7 @@ function toneMapAcesFilmic(hdrRgb, width, height, params) {
   const n = width * height;
   const rgba = new Uint8ClampedArray(n * 4);
 
-  const expMult = Math.pow(2, (params.exposure || 0) + 0.5);
+  const expMult = Math.pow(2, (params.exposure || 0) + 0.8);
   const shAmt = (params.shadows || 0) / 100;
   const hiAmt = (params.highlights || 0) / 100;
   const contrast = params.contrast || 0;
@@ -429,7 +448,7 @@ function toneMapAcesFilmic(hdrRgb, width, height, params) {
     g = linearToSrgb(acesCurve(g));
     b = linearToSrgb(acesCurve(b));
 
-    const [fr, fg, fb] = applyContrastAndVibrance(r, g, b, contrast, vibrance);
+    const [fr, fg, fb] = finishColor(r, g, b, contrast, vibrance);
     const o = i * 4;
     rgba[o] = (fr * 255 + 0.5) | 0;
     rgba[o + 1] = (fg * 255 + 0.5) | 0;
