@@ -14,7 +14,7 @@ let state = {
   refMeta: null
 };
 
-// Precomputed sRGB -> Linear LUT
+// Fallback sRGB -> Linear LUT (used only if decoder ever falls back to 8-bit)
 const SRGB_TO_LIN = new Float32Array(256);
 for (let i = 0; i < 256; i++) {
   const c = i / 255;
@@ -42,16 +42,32 @@ function postProgress(percent, label) {
 
 /**
  * Extracts normalized [0..1] linear RGB Float32Array from a wlibraw image handle.
- * Avoids double-gamma by keeping LibRaw in standard sRGB when 8-bit, then linearizing once.
+ * Uses true 16-bit linear output via toUint16Array() whenever available.
  */
 function extractLinearRgb(imageHandle) {
-  const imgData = imageHandle.toImageData();
-  const width = imgData.width;
-  const height = imgData.height;
-  const data = imgData.data;
+  const width = imageHandle.width;
+  const height = imageHandle.height;
+  const colors = imageHandle.colors || 3;
+  const bits = imageHandle.bits || 8;
   const n = width * height;
   const rgb = new Float32Array(n * 3);
 
+  if (bits === 16 && typeof imageHandle.toUint16Array === 'function') {
+    const raw = imageHandle.toUint16Array();
+    const inv = 1 / 65535;
+    for (let i = 0; i < n; i++) {
+      const s = i * colors;
+      const d = i * 3;
+      rgb[d] = raw[s] * inv;
+      rgb[d + 1] = raw[s + 1] * inv;
+      rgb[d + 2] = raw[s + 2] * inv;
+    }
+    return { rgb, width, height, bits: 16 };
+  }
+
+  // Fallback: 8-bit sRGB via toImageData(), linearized once
+  const imgData = imageHandle.toImageData();
+  const data = imgData.data;
   for (let i = 0; i < n; i++) {
     const s = i * 4;
     const d = i * 3;
@@ -59,17 +75,17 @@ function extractLinearRgb(imageHandle) {
     rgb[d + 1] = SRGB_TO_LIN[data[s + 1]];
     rgb[d + 2] = SRGB_TO_LIN[data[s + 2]];
   }
-  return { rgb, width, height, bits: imageHandle.bits || 8 };
+  return { rgb, width: imgData.width, height: imgData.height, bits: 8 };
 }
 
 /**
  * Perceptual-space hat weight: trusts clean midtones in every bracket,
- * ignores clipped highlights in bright shots and deep noise in dark shots.
+ * ignores clipped highlights in bright shots and deep read-noise in dark shots.
  */
 function exposureWeight(linLum, isDarkest, isBrightest) {
   if (linLum >= 0.94) return isDarkest ? 0.05 : 0;
-  if (linLum <= 0.0015) return isBrightest ? 0.05 : 0;
-  const p = Math.pow(linLum, 1 / 2.2); // perceptual [0..1]
+  if (linLum <= 0.0008) return isBrightest ? 0.05 : 0;
+  const p = Math.pow(linLum, 1 / 2.2);
   const d = (p - 0.5) / 0.28;
   return Math.exp(-0.5 * d * d) + 0.01;
 }
@@ -111,7 +127,7 @@ function estimateEmpiricalRatio(refRgb, movRgb, w, h, t) {
     for (let x = step; x < w - step; x += step) {
       const i = (y * w + x) * 3;
       const rLum = 0.2126 * refRgb[i] + 0.7152 * refRgb[i + 1] + 0.0722 * refRgb[i + 2];
-      if (rLum < 0.05 || rLum > 0.65) continue;
+      if (rLum < 0.04 || rLum > 0.65) continue;
 
       const u = x - cx;
       const xp = cos * u - sin * v + cx + t.tx;
@@ -119,7 +135,7 @@ function estimateEmpiricalRatio(refRgb, movRgb, w, h, t) {
       if (!sampleLinearBilinear(movRgb, w, h, xp, yp, sample)) continue;
 
       const mLum = 0.2126 * sample[0] + 0.7152 * sample[1] + 0.0722 * sample[2];
-      if (mLum < 0.05 || mLum > 0.65) continue;
+      if (mLum < 0.04 || mLum > 0.65) continue;
 
       ratios.push(mLum / rLum);
     }
@@ -219,12 +235,14 @@ async function handleMerge(files, initialParams) {
     const proxyH = refItem.proxy.height;
     items.forEach((it) => { it.proxy = null; });
 
-    // PASS 3: Streaming Full-Res Decode & Linear Radiance Merge
-    postProgress(48, 'Decoding reference frame (full-res)...');
+    // PASS 3: Streaming Full-Res 16-bit Linear Decode & Radiance Merge
+    postProgress(48, 'Decoding reference frame (16-bit linear)...');
     let refDecode = decodeFullLinear(wlibraw, refItem, true);
     const fullW = refDecode.width;
     const fullH = refDecode.height;
     const numPixels = fullW * fullH;
+
+    postLog(`Full-res decode: ${fullW}×${fullH} (${refDecode.bits}-bit linear pipeline).`);
 
     const scaleX = fullW / proxyW;
     const scaleY = fullH / proxyH;
@@ -313,7 +331,7 @@ async function handleMerge(files, initialParams) {
           const normB = sample[2] * invRatio;
 
           const rLum = 0.2126 * refRgb[idx] + 0.7152 * refRgb[idx + 1] + 0.0722 * refRgb[idx + 2];
-          if (rLum > 0.04 && rLum < 0.85) {
+          if (rLum > 0.03 && rLum < 0.85) {
             const normLum = mLum * invRatio;
             const relDiff = Math.abs(normLum - rLum) / (rLum + 0.04);
             if (relDiff > 0.5) {
@@ -400,23 +418,37 @@ async function handleMerge(files, initialParams) {
   }
 }
 
-function decodeFullLinear(wlibraw, item, logHandleInfo = false) {
+function decodeFullLinear(wlibraw, item, logStats = false) {
   let fh = null;
   let ih = null;
   try {
     const bytes = new Uint8Array(item.buffer);
     fh = wlibraw.open(bytes);
-    // Keep standard sRGB gamma from LibRaw (no gamma:[1,1]) so SRGB_TO_LIN runs exactly once
+    // Request true 16-bit linear RGB (no auto-brightening, linear gamma)
     ih = fh.decode({
       halfSize: false,
       useCameraWb: true,
-      noAutoBright: true
+      outputBps: 16,
+      noAutoBright: true,
+      gamma: [1, 1]
     });
-    if (logHandleInfo) {
-      const protoKeys = Object.getOwnPropertyNames(Object.getPrototypeOf(ih) || {});
-      postLog(`Decoder handle props: ${Object.keys(ih).join(', ')} | methods: ${protoKeys.join(', ')}`);
+    const out = extractLinearRgb(ih);
+    if (logStats) {
+      let sum = 0;
+      let maxV = 0;
+      const step = Math.max(1, Math.floor(out.rgb.length / 30000));
+      let cnt = 0;
+      for (let i = 0; i < out.rgb.length; i += step) {
+        const v = out.rgb[i];
+        sum += v;
+        if (v > maxV) maxV = v;
+        cnt++;
+      }
+      postLog(
+        `16-bit check: bits=${ih.bits}, colors=${ih.colors}, mean=${(sum / cnt).toFixed(4)}, max=${maxV.toFixed(4)}`
+      );
     }
-    return extractLinearRgb(ih);
+    return out;
   } finally {
     try { ih?.free?.(); } catch {}
     try { fh?.close?.(); } catch {}
