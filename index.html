@@ -12,14 +12,13 @@
 <body>
   <header>
     <h1>Drone HDR Merge</h1>
-    <span class="badge">M3 • JPG + DNG</span>
+    <span id="offlineBadge" class="badge">M4 • Pro HDR</span>
   </header>
-
 
   <main>
     <section class="card controls">
       <label class="file-btn" for="dngInput">
-        Select 3–5 Mini 3 Pro DNGs
+        Select 2–5 Mini 3 Pro DNGs
       </label>
       <input id="dngInput" type="file" multiple hidden />
 
@@ -32,21 +31,34 @@
 
     <section id="editorSection" class="card hidden">
       <div class="preview-header">
-        <strong>Merged Preview</strong>
-        <span id="resolutionBadge" class="badge"></span>
+        <div>
+          <strong>Preview</strong>
+          <span class="hint-text">Hold image for original</span>
+        </div>
+        <div class="preview-tools">
+          <button id="clippingToggleBtn" type="button" class="chip-btn">Clip</button>
+          <span id="resolutionBadge" class="badge"></span>
+        </div>
       </div>
 
-      <canvas id="previewCanvas"></canvas>
+      <div class="preview-stage">
+        <canvas id="previewCanvas"></canvas>
+        <div id="comparePill" class="compare-pill hidden">Original (Middle Bracket)</div>
+      </div>
 
       <div class="mode-row">
-        <button type="button" class="mode-btn active" data-mode="mertens">Exposure Fusion</button>
+        <button type="button" class="mode-btn active" data-mode="agx">Pro HDR (AgX)</button>
         <button type="button" class="mode-btn" data-mode="aces">ACES Filmic</button>
       </div>
 
       <div class="sliders">
         <div class="slider-row">
-          <div class="slider-head"><span>Exposure</span><span id="exposureVal">0.00 EV</span></div>
+          <div class="slider-head"><span>Exposure</span><span id="exposureVal">+0.00 EV</span></div>
           <input id="exposureSlider" type="range" min="-2" max="2" step="0.05" value="0" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Dehaze</span><span id="dehazeVal">15</span></div>
+          <input id="dehazeSlider" type="range" min="0" max="100" step="2" value="15" />
         </div>
         <div class="slider-row">
           <div class="slider-head"><span>Highlights</span><span id="highlightsVal">0</span></div>
@@ -57,23 +69,38 @@
           <input id="shadowsSlider" type="range" min="-100" max="100" step="2" value="0" />
         </div>
         <div class="slider-row">
+          <div class="slider-head"><span>Whites</span><span id="whitesVal">0</span></div>
+          <input id="whitesSlider" type="range" min="-50" max="50" step="1" value="0" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Blacks</span><span id="blacksVal">0</span></div>
+          <input id="blacksSlider" type="range" min="-50" max="50" step="1" value="0" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Clarity</span><span id="clarityVal">+15</span></div>
+          <input id="claritySlider" type="range" min="-50" max="100" step="2" value="15" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Warmth</span><span id="warmthVal">0</span></div>
+          <input id="warmthSlider" type="range" min="-50" max="50" step="1" value="0" />
+        </div>
+        <div class="slider-row">
           <div class="slider-head"><span>Contrast</span><span id="contrastVal">+10</span></div>
           <input id="contrastSlider" type="range" min="-50" max="50" step="1" value="10" />
         </div>
         <div class="slider-row">
-          <div class="slider-head"><span>Vibrance</span><span id="vibranceVal">+15</span></div>
-          <input id="vibranceSlider" type="range" min="-50" max="50" step="1" value="15" />
+          <div class="slider-head"><span>Vibrance</span><span id="vibranceVal">+10</span></div>
+          <input id="vibranceSlider" type="range" min="-50" max="50" step="1" value="10" />
         </div>
       </div>
 
       <div class="action-row">
-        <button id="exportJpgBtn" type="button" class="primary-btn" disabled>Save Full-Res JPG</button>
+        <button id="exportJpgBtn" type="button" class="primary-btn" disabled>Save Pro JPG</button>
         <button id="exportDngBtn" type="button" class="primary-btn" disabled>Save 16-bit DNG</button>
       </div>
-      <div style="margin-top: 8px;">
-        <button id="resetSlidersBtn" type="button" class="secondary-btn" style="width: 100%;">Reset Sliders</button>
+      <div class="reset-row">
+        <button id="resetSlidersBtn" type="button" class="secondary-btn">Reset Sliders</button>
       </div>
-
 
       <details class="brackets-details">
         <summary>Bracket EV & Alignment Report</summary>
