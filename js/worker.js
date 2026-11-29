@@ -4,7 +4,6 @@ import { buildPreviewHdr, toneMapBuffer } from './tonemap.js';
 
 let wlibrawPromise = null;
 
-// Persistent merged HDR state in Worker memory
 let state = {
   hdrRgb: null,
   width: 0,
@@ -15,7 +14,7 @@ let state = {
   refMeta: null
 };
 
-// Precomputed sRGB -> Linear LUT (fallback if decoder returns 8-bit)
+// Precomputed sRGB -> Linear LUT
 const SRGB_TO_LIN = new Float32Array(256);
 for (let i = 0; i < 256; i++) {
   const c = i / 255;
@@ -43,44 +42,16 @@ function postProgress(percent, label) {
 
 /**
  * Extracts normalized [0..1] linear RGB Float32Array from a wlibraw image handle.
- * Handles both 16-bit linear and 8-bit sRGB gracefully.
+ * Avoids double-gamma by keeping LibRaw in standard sRGB when 8-bit, then linearizing once.
  */
 function extractLinearRgb(imageHandle) {
-  const width = imageHandle.width;
-  const height = imageHandle.height;
-  const bits = imageHandle.bits || 8;
-  const colors = imageHandle.colors || 3;
+  const imgData = imageHandle.toImageData();
+  const width = imgData.width;
+  const height = imgData.height;
+  const data = imgData.data;
   const n = width * height;
   const rgb = new Float32Array(n * 3);
 
-  if (bits === 16 && imageHandle.data) {
-    const raw = imageHandle.data;
-    const inv = 1 / 65535;
-    if (raw instanceof Uint16Array) {
-      for (let i = 0; i < n; i++) {
-        const s = i * colors;
-        const d = i * 3;
-        rgb[d] = raw[s] * inv;
-        rgb[d + 1] = raw[s + 1] * inv;
-        rgb[d + 2] = raw[s + 2] * inv;
-      }
-      return { rgb, width, height, bits: 16 };
-    }
-    if (raw instanceof Uint8Array && raw.byteLength >= n * colors * 2) {
-      for (let i = 0; i < n; i++) {
-        const s = i * colors * 2;
-        const d = i * 3;
-        rgb[d] = (raw[s] | (raw[s + 1] << 8)) * inv;
-        rgb[d + 1] = (raw[s + 2] | (raw[s + 3] << 8)) * inv;
-        rgb[d + 2] = (raw[s + 4] | (raw[s + 5] << 8)) * inv;
-      }
-      return { rgb, width, height, bits: 16 };
-    }
-  }
-
-  // Fallback: 8-bit RGBA via toImageData(), linearized with sRGB LUT
-  const imgData = imageHandle.toImageData();
-  const data = imgData.data;
   for (let i = 0; i < n; i++) {
     const s = i * 4;
     const d = i * 3;
@@ -88,17 +59,18 @@ function extractLinearRgb(imageHandle) {
     rgb[d + 1] = SRGB_TO_LIN[data[s + 1]];
     rgb[d + 2] = SRGB_TO_LIN[data[s + 2]];
   }
-  return { rgb, width: imgData.width, height: imgData.height, bits: 8 };
+  return { rgb, width, height, bits: imageHandle.bits || 8 };
 }
 
 /**
- * Smooth hat weighting function: trusts midtones, ignores blown highlights & crushed shadows.
+ * Perceptual-space hat weight: trusts clean midtones in every bracket,
+ * ignores clipped highlights in bright shots and deep noise in dark shots.
  */
-function exposureWeight(v, isDarkest, isBrightest) {
-  if (v >= 0.96) return isDarkest ? 0.05 : 0;
-  if (v <= 0.015) return isBrightest ? 0.05 : 0;
-  // Bell curve peaking at 0.5
-  const d = (v - 0.5) / 0.32;
+function exposureWeight(linLum, isDarkest, isBrightest) {
+  if (linLum >= 0.94) return isDarkest ? 0.05 : 0;
+  if (linLum <= 0.0015) return isBrightest ? 0.05 : 0;
+  const p = Math.pow(linLum, 1 / 2.2); // perceptual [0..1]
+  const d = (p - 0.5) / 0.28;
   return Math.exp(-0.5 * d * d) + 0.01;
 }
 
@@ -125,10 +97,6 @@ function sampleLinearBilinear(rgb, w, h, x, y, out3) {
   return true;
 }
 
-/**
- * Measures empirical midtone gain between aligned bracket and reference frame.
- * Protects against any hidden auto-brightness scaling inside LibRaw.
- */
 function estimateEmpiricalRatio(refRgb, movRgb, w, h, t) {
   const cx = w * 0.5;
   const cy = h * 0.5;
@@ -143,7 +111,7 @@ function estimateEmpiricalRatio(refRgb, movRgb, w, h, t) {
     for (let x = step; x < w - step; x += step) {
       const i = (y * w + x) * 3;
       const rLum = 0.2126 * refRgb[i] + 0.7152 * refRgb[i + 1] + 0.0722 * refRgb[i + 2];
-      if (rLum < 0.08 || rLum > 0.72) continue;
+      if (rLum < 0.05 || rLum > 0.65) continue;
 
       const u = x - cx;
       const xp = cos * u - sin * v + cx + t.tx;
@@ -151,7 +119,7 @@ function estimateEmpiricalRatio(refRgb, movRgb, w, h, t) {
       if (!sampleLinearBilinear(movRgb, w, h, xp, yp, sample)) continue;
 
       const mLum = 0.2126 * sample[0] + 0.7152 * sample[1] + 0.0722 * sample[2];
-      if (mLum < 0.08 || mLum > 0.72) continue;
+      if (mLum < 0.05 || mLum > 0.65) continue;
 
       ratios.push(mLum / rLum);
     }
@@ -178,7 +146,6 @@ async function handleMerge(files, initialParams) {
   const tStart = performance.now();
 
   try {
-    // Free any previous HDR state first to keep Safari RAM low
     state.hdrRgb = null;
     state.previewHdr = null;
 
@@ -188,9 +155,7 @@ async function handleMerge(files, initialParams) {
       throw new Error('Select at least 2 bracketed DNG files to merge.');
     }
 
-    // -----------------------------------------------------------------------
-    // PASS 1: Read EXIF & build ~640px grayscale proxies (one file at a time)
-    // -----------------------------------------------------------------------
+    // PASS 1: EXIF + ~640px grayscale proxies
     const items = [];
     for (let i = 0; i < count; i++) {
       postProgress(Math.round((i / count) * 25), `Reading bracket ${i + 1}/${count}...`);
@@ -223,23 +188,17 @@ async function handleMerge(files, initialParams) {
       }
     }
 
-    // Sort darkest -> brightest, choose middle frame as reference
     items.sort((a, b) => a.evScore - b.evScore);
     const refIdx = Math.floor(count / 2);
     const refItem = items[refIdx];
     const refEv = refItem.evScore;
-
-    items.forEach((it) => {
-      it.evRel = it.evScore - refEv;
-    });
+    items.forEach((it) => { it.evRel = it.evScore - refEv; });
 
     postLog(
       `Sorted ${count} brackets. Reference: ${refItem.name} (1/${Math.round(1 / refItem.shutter)}s, ISO ${Math.round(refItem.iso)}).`
     );
 
-    // -----------------------------------------------------------------------
-    // PASS 2: Align all proxies to reference frame (MTB + Sub-Pixel ECC)
-    // -----------------------------------------------------------------------
+    // PASS 2: Align proxies to reference
     const proxyTransforms = [];
     for (let i = 0; i < count; i++) {
       if (i === refIdx) {
@@ -256,23 +215,17 @@ async function handleMerge(files, initialParams) {
       proxyTransforms.push(t);
     }
 
-    // Free proxy memory before full-res decoding
     const proxyW = refItem.proxy.width;
     const proxyH = refItem.proxy.height;
     items.forEach((it) => { it.proxy = null; });
 
-    // -----------------------------------------------------------------------
     // PASS 3: Streaming Full-Res Decode & Linear Radiance Merge
-    // -----------------------------------------------------------------------
-    postProgress(48, `Decoding reference frame (full-res)...`);
-    let refDecode = decodeFullLinear(wlibraw, refItem);
+    postProgress(48, 'Decoding reference frame (full-res)...');
+    let refDecode = decodeFullLinear(wlibraw, refItem, true);
     const fullW = refDecode.width;
     const fullH = refDecode.height;
     const numPixels = fullW * fullH;
 
-    postLog(`Full-res decode: ${fullW}×${fullH} (${refDecode.bits}-bit linear pipeline).`);
-
-    // Scale proxy alignment transforms to exact full-res coordinates
     const scaleX = fullW / proxyW;
     const scaleY = fullH / proxyH;
     const transforms = proxyTransforms.map((t) => ({
@@ -287,11 +240,9 @@ async function handleMerge(files, initialParams) {
       `Overlap crop: ${crop.width}×${crop.height} (trimmed ${fullW - crop.width}px W, ${fullH - crop.height}px H).`
     );
 
-    // Allocate persistent HDR accumulator (~195 MB total for 12MP)
     const hdrRgb = new Float32Array(numPixels * 3);
     const hdrWeight = new Float32Array(numPixels);
 
-    // Accumulate reference frame (exposure ratio = 1.0)
     const refRgb = refDecode.rgb;
     for (let i = 0; i < numPixels; i++) {
       const idx = i * 3;
@@ -306,11 +257,8 @@ async function handleMerge(files, initialParams) {
       hdrRgb[idx + 2] = b * w;
       hdrWeight[i] = w;
     }
-
-    // Release raw buffer of reference frame
     refItem.buffer = null;
 
-    // Decode & merge remaining brackets ONE AT A TIME
     const cx = fullW * 0.5;
     const cy = fullH * 0.5;
     const sample = new Float32Array(3);
@@ -324,14 +272,13 @@ async function handleMerge(files, initialParams) {
 
       const it = items[i];
       const t = transforms[i];
-      const decoded = decodeFullLinear(wlibraw, it);
-      it.buffer = null; // Free 24 MB raw buffer immediately
+      const decoded = decodeFullLinear(wlibraw, it, false);
+      it.buffer = null;
 
       const exifRatio = Math.pow(2, it.evRel);
       const empRatio = estimateEmpiricalRatio(refRgb, decoded.rgb, fullW, fullH, t);
-      // Use empirical ratio if LibRaw auto-scaled exposure, otherwise stick to exact EXIF ratio
       const ratio =
-        empRatio && Math.abs(Math.log2(empRatio / exifRatio)) > 0.25 ? empRatio : exifRatio;
+        empRatio && Math.abs(Math.log2(empRatio / exifRatio)) > 0.35 ? empRatio : exifRatio;
       const invRatio = 1 / ratio;
 
       postLog(
@@ -365,14 +312,12 @@ async function handleMerge(files, initialParams) {
           const normG = sample[1] * invRatio;
           const normB = sample[2] * invRatio;
 
-          // Basic de-ghosting: if reference pixel is well-exposed and this bracket diverges
-          // sharply (moving clouds/water/cars), attenuate this bracket's weight
           const rLum = 0.2126 * refRgb[idx] + 0.7152 * refRgb[idx + 1] + 0.0722 * refRgb[idx + 2];
-          if (rLum > 0.05 && rLum < 0.85) {
+          if (rLum > 0.04 && rLum < 0.85) {
             const normLum = mLum * invRatio;
             const relDiff = Math.abs(normLum - rLum) / (rLum + 0.04);
-            if (relDiff > 0.45) {
-              w *= Math.exp(-3.0 * (relDiff - 0.45));
+            if (relDiff > 0.5) {
+              w *= Math.exp(-3.0 * (relDiff - 0.5));
             }
           }
 
@@ -384,12 +329,9 @@ async function handleMerge(files, initialParams) {
       }
     }
 
-    // Free reference RGB buffer
     refDecode = null;
 
-    // -----------------------------------------------------------------------
-    // PASS 4: Normalize & Crop into Final Persistent HDR Buffer
-    // -----------------------------------------------------------------------
+    // PASS 4: Normalize & Crop
     postProgress(88, 'Finalizing HDR buffer & rendering preview...');
     const cw = crop.width;
     const ch = crop.height;
@@ -415,7 +357,6 @@ async function handleMerge(files, initialParams) {
       }
     }
 
-    // Store compact cropped HDR buffer & ~1MP preview proxy
     state.hdrRgb = finalHdr;
     state.width = cw;
     state.height = ch;
@@ -459,19 +400,22 @@ async function handleMerge(files, initialParams) {
   }
 }
 
-function decodeFullLinear(wlibraw, item) {
+function decodeFullLinear(wlibraw, item, logHandleInfo = false) {
   let fh = null;
   let ih = null;
   try {
     const bytes = new Uint8Array(item.buffer);
     fh = wlibraw.open(bytes);
+    // Keep standard sRGB gamma from LibRaw (no gamma:[1,1]) so SRGB_TO_LIN runs exactly once
     ih = fh.decode({
       halfSize: false,
       useCameraWb: true,
-      outputBps: 16,
-      noAutoBright: true,
-      gamma: [1, 1]
+      noAutoBright: true
     });
+    if (logHandleInfo) {
+      const protoKeys = Object.getOwnPropertyNames(Object.getPrototypeOf(ih) || {});
+      postLog(`Decoder handle props: ${Object.keys(ih).join(', ')} | methods: ${protoKeys.join(', ')}`);
+    }
     return extractLinearRgb(ih);
   } finally {
     try { ih?.free?.(); } catch {}
