@@ -1,6 +1,7 @@
 /**
- * 16-bit Uncompressed Linear DNG (v1.4) Binary Encoder + Reference Lens-Tag Reader
- * - Extracts DJI OpcodeList3 (Tag 51022) & camera identity from IFD0 / SubIFDs
+ * 16-bit Uncompressed Linear DNG (v1.4) Binary Encoder + Reference Lens-Tag & GainMap Parser
+ * - Extracts DJI OpcodeList3 (Tag 51022) & camera metadata from IFD0 / SubIFDs
+ * - Parses DNG Opcode ID 9 (GainMap) grids so in-app JPGs match Lightroom's vignette fix
  * - Packs a Linear sRGB (D65) Float32 HDR buffer into a standards-compliant Linear DNG
  */
 
@@ -21,8 +22,7 @@ const XYZ_D65_TO_SRGB = [
 
 /**
  * Scans IFD0 and all SubIFDs of a reference DJI DNG ArrayBuffer to extract
- * OpcodeList3 (Tag 51022: post-demosaic GainMap vignette & distortion opcodes)
- * and exact camera model strings.
+ * OpcodeList3 (Tag 51022) and camera identity strings.
  */
 export function extractDngLensTags(arrayBuffer) {
   const result = {
@@ -38,7 +38,6 @@ export function extractDngLensTags(arrayBuffer) {
   const view = new DataView(arrayBuffer);
   const u8 = new Uint8Array(arrayBuffer);
 
-  // Check TIFF byte order ("II" = little-endian, "MM" = big-endian)
   const b0 = u8[0];
   const b1 = u8[1];
   let le;
@@ -71,17 +70,14 @@ export function extractDngLensTags(arrayBuffer) {
 
       if (valOff + byteSize > arrayBuffer.byteLength) continue;
 
-      // SubIFDs (Tag 330): DJI stores full-res RAW & OpcodeList3 inside a SubIFD
       if (tagId === 330 && (type === TYPE_LONG || type === 13)) {
         for (let k = 0; k < count; k++) {
           const subOff = view.getUint32(valOff + k * 4, le);
           if (subOff && !visited.has(subOff)) queue.push(subOff);
         }
       } else if (tagId === 51022 && byteSize > 0) {
-        // OpcodeList3: copy raw big-endian opcode payload verbatim
         result.opcodeList3 = new Uint8Array(arrayBuffer.slice(valOff, valOff + byteSize));
       } else if (tagId === 51009 && byteSize > 0) {
-        // Track OpcodeList2 size for diagnostics only (Bayer-domain, not copied to RGB Linear DNG)
         result.opcodeList2Bytes = byteSize;
       } else if (tagId === 271 && type === TYPE_ASCII && !result.make) {
         result.make = readAscii(u8, valOff, count);
@@ -92,7 +88,6 @@ export function extractDngLensTags(arrayBuffer) {
       }
     }
 
-    // Follow chained IFDs if present
     if (endOfEntries + 4 <= arrayBuffer.byteLength) {
       const nextIfd = view.getUint32(endOfEntries, le);
       if (nextIfd && !visited.has(nextIfd)) queue.push(nextIfd);
@@ -100,6 +95,87 @@ export function extractDngLensTags(arrayBuffer) {
   }
 
   return result;
+}
+
+/**
+ * Parses DNG Opcode ID 9 (GainMap) grids out of a big-endian OpcodeList3 payload.
+ * Used to apply factory vignette correction to in-app previews and JPG exports.
+ */
+export function parseOpcodeList3GainMaps(opcodeBytes) {
+  const maps = [];
+  if (!opcodeBytes || opcodeBytes.byteLength < 20) return maps;
+
+  const view = new DataView(
+    opcodeBytes.buffer,
+    opcodeBytes.byteOffset,
+    opcodeBytes.byteLength
+  );
+  const totalLen = opcodeBytes.byteLength;
+  const numOpcodes = view.getUint32(0, false); // Opcode lists are always big-endian
+  let pos = 4;
+
+  for (let k = 0; k < numOpcodes && pos + 16 <= totalLen; k++) {
+    const opcodeId = view.getUint32(pos, false);
+    const paramBytes = view.getUint32(pos + 12, false);
+    const paramStart = pos + 16;
+    const nextPos = paramStart + paramBytes;
+    if (nextPos > totalLen) break;
+
+    if (opcodeId === 9 && paramBytes >= 76) {
+      const top = view.getUint32(paramStart + 0, false);
+      const left = view.getUint32(paramStart + 4, false);
+      const bottom = view.getUint32(paramStart + 8, false);
+      const right = view.getUint32(paramStart + 12, false);
+      const plane = view.getUint32(paramStart + 16, false);
+      const planes = view.getUint32(paramStart + 20, false);
+      const mapPointsV = view.getUint32(paramStart + 32, false);
+      const mapPointsH = view.getUint32(paramStart + 36, false);
+      const mapSpacingV = view.getFloat64(paramStart + 40, false);
+      const mapSpacingH = view.getFloat64(paramStart + 48, false);
+      const mapOriginV = view.getFloat64(paramStart + 56, false);
+      const mapOriginH = view.getFloat64(paramStart + 64, false);
+      const mapPlanes = view.getUint32(paramStart + 72, false);
+
+      const floatCount = mapPointsV * mapPointsH * mapPlanes;
+      if (
+        mapPointsV >= 2 &&
+        mapPointsH >= 2 &&
+        mapPlanes >= 1 &&
+        mapPlanes <= 4 &&
+        mapSpacingV > 0 &&
+        mapSpacingH > 0 &&
+        76 + floatCount * 4 <= paramBytes
+      ) {
+        const gains = new Float32Array(floatCount);
+        let fOff = paramStart + 76;
+        for (let i = 0; i < floatCount; i++) {
+          const g = view.getFloat32(fOff, false);
+          gains[i] = Number.isFinite(g) && g > 0.25 && g < 6.0 ? g : 1.0;
+          fOff += 4;
+        }
+        maps.push({
+          top,
+          left,
+          bottom,
+          right,
+          plane,
+          planes: Math.max(1, planes),
+          mapPointsV,
+          mapPointsH,
+          mapSpacingV,
+          mapSpacingH,
+          mapOriginV,
+          mapOriginH,
+          mapPlanes,
+          gains
+        });
+      }
+    }
+
+    pos = nextPos;
+  }
+
+  return maps;
 }
 
 function readAscii(u8, offset, count) {
@@ -129,6 +205,7 @@ export function encodeLinearDng(hdrRgb, width, height, meta = {}, lensTags = nul
 
   const rawMake = (lensTags?.make || meta.make || 'DJI').trim();
   const rawModel = (lensTags?.model || meta.model || 'Mini 3 Pro').trim();
+  // Append "Linear HDR" so Lightroom uses our Linear sRGB ColorMatrix1 instead of a raw Bayer profile
   const rawUnique = `${(lensTags?.uniqueCameraModel || `${rawMake} ${rawModel}`).trim()} Linear HDR`;
 
   const makeStr = `${rawMake}\0`;
@@ -140,7 +217,7 @@ export function encodeLinearDng(hdrRgb, width, height, meta = {}, lensTags = nul
 
   // 2. Build IFD entries (MUST stay in strictly ascending tag ID order)
   const tags = [
-    { id: 254, type: TYPE_LONG, count: 1, val: [0] },                                   // NewSubfileType (Full-res)
+    { id: 254, type: TYPE_LONG, count: 1, val: [0] },                                   // NewSubfileType
     { id: 256, type: TYPE_LONG, count: 1, val: [width] },                               // ImageWidth
     { id: 257, type: TYPE_LONG, count: 1, val: [height] },                              // ImageLength
     { id: 258, type: TYPE_SHORT, count: 3, val: [16, 16, 16] },                         // BitsPerSample
@@ -148,27 +225,26 @@ export function encodeLinearDng(hdrRgb, width, height, meta = {}, lensTags = nul
     { id: 262, type: TYPE_SHORT, count: 1, val: [34892] },                              // Photometric (LinearRaw)
     { id: 271, type: TYPE_ASCII, count: makeStr.length, val: makeStr },                 // Make
     { id: 272, type: TYPE_ASCII, count: modelStr.length, val: modelStr },               // Model
-    { id: 273, type: TYPE_LONG, count: 1, val: [0], isStripOffset: true },              // StripOffsets (patched below)
+    { id: 273, type: TYPE_LONG, count: 1, val: [0], isStripOffset: true },              // StripOffsets
     { id: 274, type: TYPE_SHORT, count: 1, val: [1] },                                  // Orientation (TopLeft)
     { id: 277, type: TYPE_SHORT, count: 1, val: [3] },                                  // SamplesPerPixel
     { id: 278, type: TYPE_LONG, count: 1, val: [height] },                              // RowsPerStrip
     { id: 279, type: TYPE_LONG, count: 1, val: [pixelByteCount] },                      // StripByteCounts
-    { id: 284, type: TYPE_SHORT, count: 1, val: [1] },                                  // PlanarConfiguration (Chunky)
+    { id: 284, type: TYPE_SHORT, count: 1, val: [1] },                                  // PlanarConfiguration
     { id: 305, type: TYPE_ASCII, count: softwareStr.length, val: softwareStr },         // Software
-    { id: 339, type: TYPE_SHORT, count: 3, val: [1, 1, 1] },                            // SampleFormat (Unsigned Int)
+    { id: 339, type: TYPE_SHORT, count: 3, val: [1, 1, 1] },                            // SampleFormat (Uint)
     { id: 50706, type: TYPE_BYTE, count: 4, val: [1, 4, 0, 0] },                        // DNGVersion (1.4.0.0)
     { id: 50707, type: TYPE_BYTE, count: 4, val: [1, 4, 0, 0] },                        // DNGBackwardVersion
     { id: 50708, type: TYPE_ASCII, count: uniqueModelStr.length, val: uniqueModelStr }, // UniqueCameraModel
     { id: 50714, type: TYPE_SHORT, count: 3, val: [0, 0, 0] },                          // BlackLevel
     { id: 50717, type: TYPE_LONG, count: 3, val: [65535, 65535, 65535] },               // WhiteLevel
     { id: 50720, type: TYPE_LONG, count: 2, val: [width, height] },                     // DefaultCropSize
-    { id: 50721, type: TYPE_SRATIONAL, count: 9, val: XYZ_D65_TO_SRGB },                // ColorMatrix1 (XYZ D65 -> sRGB)
+    { id: 50721, type: TYPE_SRATIONAL, count: 9, val: XYZ_D65_TO_SRGB },                // ColorMatrix1
     { id: 50728, type: TYPE_RATIONAL, count: 3, val: [1, 1, 1] },                       // AsShotNeutral
     { id: 50730, type: TYPE_SRATIONAL, count: 1, val: [baselineEv] },                   // BaselineExposure
     { id: 50778, type: TYPE_SHORT, count: 1, val: [21] }                                // CalibrationIlluminant1 (D65)
   ];
 
-  // Append DJI OpcodeList3 (vignette GainMap + distortion correction) if extracted
   const hasOpcode3 = Boolean(lensTags?.opcodeList3 && lensTags.opcodeList3.byteLength > 0);
   if (hasOpcode3) {
     tags.push({
@@ -204,7 +280,7 @@ export function encodeLinearDng(hdrRgb, width, height, meta = {}, lensTags = nul
     }
   }
 
-  // 4. Allocate output ArrayBuffer & write TIFF/DNG header + IFD
+  // 4. Write TIFF/DNG header + IFD
   const buffer = new ArrayBuffer(totalBytes);
   const view = new DataView(buffer);
   const u8 = new Uint8Array(buffer);
@@ -213,7 +289,6 @@ export function encodeLinearDng(hdrRgb, width, height, meta = {}, lensTags = nul
   u8[1] = 0x49;
   view.setUint16(2, 42, true);
   view.setUint32(4, ifdOffset, true);
-
   view.setUint16(ifdOffset, tags.length, true);
 
   let entryPos = ifdOffset + 2;
@@ -273,7 +348,7 @@ function getTagByteSize(type, count) {
     case TYPE_SHORT:
       return count * 2;
     case TYPE_LONG:
-    case 13: // IFD pointer type
+    case 13:
       return count * 4;
     case TYPE_RATIONAL:
     case TYPE_SRATIONAL:
